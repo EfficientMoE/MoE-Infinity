@@ -17,6 +17,12 @@ tensor sizes, real routing) rather than a fabricated constant.
 The measurement bundle produced on the GPU is kept separate from the pure row
 derivation (:func:`derive_rows`) so the schema/gate pipeline is testable
 without a device.
+
+Rows derived here are trace-replay *performance* evidence: all three arms
+share the measured decode timings and differ only in replayed H2D byte volume.
+They therefore carry ``evidence="replay"`` and null quality metrics; quality is
+not measured by this harness, so these rows can pass only the separate
+performance gate and are ineligible for the release gate.
 """
 
 from __future__ import annotations
@@ -294,6 +300,7 @@ def derive_rows(bundle: MeasurementBundle) -> List[dict]:
             throughput = decode_tokens / decode_wall if decode_wall > 0 else 0.0
             row = {
                 "mode": arm,
+                "evidence": "replay",
                 "model": bundle.model,
                 "checkpoint_fingerprint": bundle.checkpoint_fingerprint,
                 "format": _ARM_FORMAT[arm].value,
@@ -303,8 +310,8 @@ def derive_rows(bundle: MeasurementBundle) -> List[dict]:
                 "software": dict(bundle.software),
                 "workload": dict(bundle.workload_meta),
                 "quality": {
-                    "perplexity": bundle.perplexity_proxy,
-                    "greedy_agreement": 1.0,
+                    "perplexity": None,
+                    "greedy_agreement": None,
                 },
                 "memory": {
                     "budget_bytes": int(bundle.budget_bytes),

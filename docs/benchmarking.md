@@ -2,6 +2,10 @@
 
 Adaptive benchmarks use `deterministic-v1`, canonical/static-low/adaptive arms, H2D and `peak_accounted_bytes`, TTFT, TPOT p50/p90/p99, throughput, quality-attestation, five measured repetitions, and a `release_gate`; no speedup is guaranteed.
 
+Adaptive rows carry an explicit `evidence` field. Rows derived by replaying a measured routing trace (`bench_e2e.py` without a quality measurement) are marked `evidence="replay"` and emit `quality` metrics as `null`, because no quality measurement was taken. Replay rows remain usable for the separate performance gate (`h2d_regression`, `tpot_regression`, fallback, and five-repetitions checks) but are ineligible for `release_gate`.
+
+`release_gate` requires every row to declare `evidence="measured"` and to share one checkpoint, workload, hardware, software, converter version, and quality-attestation digest. It also requires five repetitions per arm, finite typed numeric metrics (booleans are rejected), and measured per-arm quality: every arm's greedy agreement must be at least 0.99 and each non-canonical arm's median perplexity must be no more than 1% above the canonical median. Legacy rows without `evidence` remain readable and can still be compared through the performance gate, but they cannot pass `release_gate`.
+
 This guide covers the benchmark entry points under `benchmarks/`, labels each one as a stable user workflow, contributor-only spike, helper or report tool, or excluded helper module, and keeps the TTFT vs decode guidance in one place.
 
 If you want the cross-framework comparison table, start with [Benchmark reproduction](benchmark_reproduction.md). For the expert I/O profiler flow, see [benchmarks/expert_io_microbench/README.md](../benchmarks/expert_io_microbench/README.md). For ContextPilot and DeepSeek-V4-Flash background, see [ContextPilot](contextpilot/README.md) and [DeepSeek-V4-Flash](../moe_infinity/models/deepseek_v4/README.md).
