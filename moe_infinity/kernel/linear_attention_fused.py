@@ -87,7 +87,12 @@ def chunk_gated_delta_rule_fused(
     output_final_state: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    from fla.modules.l2norm import l2norm_fwd
+    try:
+        from fla.modules.norm.l2norm import l2norm_fwd
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"fla.modules.norm", "fla.modules.norm.l2norm"}:
+            raise
+        from fla.modules.l2norm import l2norm_fwd
     from fla.ops.utils import chunk_local_cumsum
     from fla.ops.utils.constant import RCP_LN2
 
