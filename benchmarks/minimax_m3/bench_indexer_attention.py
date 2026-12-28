@@ -14,7 +14,10 @@ events. Only the ``S=8192`` row gates kernel landing: the kernel lands only if
 record-only.
 
 On newer transformers without the legacy ``build_block_mask`` indexer contract
-the sweep fails clearly before timing and emits no acceleration metric.
+the sweep fails clearly before timing and emits no acceleration metric. The
+sweep also aborts before timing when the kernel entry returns attention
+probabilities (dense fallback), so dense timing is never reported as custom
+acceleration.
 
 The sweep needs a GPU; ``--help`` and ``--enforce`` run on CPU. Manual GPU run:
 
@@ -83,6 +86,15 @@ def _build_inputs(config, seq_len: int, device: torch.device, dtype):
     return hidden_states, (cos, sin), position_ids
 
 
+def _abort_dense_fallback() -> None:
+    print(
+        "ERROR: indexer kernel path returned attention probabilities; that "
+        "is the dense fallback, so refusing to time or claim speedup.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
 def _time_ms(run, warmup: int, iters: int) -> float:
     for _ in range(warmup):
         run()
@@ -133,15 +145,19 @@ def run_sweep(args) -> None:
             )
 
         def run_kernel():
-            return indexer_attention_forward(
+            out, weights = indexer_attention_forward(
                 module,
                 hidden_states,
                 position_embeddings,
                 None,
                 position_ids=position_ids,
             )
+            if weights is not None:
+                _abort_dense_fallback()
+            return out
 
         with torch.no_grad():
+            run_kernel()
             t_eager = _time_ms(run_eager, args.warmup, args.iters)
             t_kernel = _time_ms(run_kernel, args.warmup, args.iters)
 
