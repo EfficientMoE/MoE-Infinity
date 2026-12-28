@@ -681,6 +681,110 @@ class DistributedExpertExecutor:
         trace_ids = union_experts_from_mask(router_mask)
         return mask, weights, trace_ids
 
+    def _router_mass_observations(
+        self, layer_id, router_mask, router_weights, num_expert
+    ):
+        from moe_infinity.memory.adaptive_precision_policy import ExpertKey
+
+        if (
+            not torch.is_tensor(router_mask)
+            or not torch.is_tensor(router_weights)
+            or router_mask.dim() < 2
+            or router_mask.shape != router_weights.shape
+            or router_mask.device != router_weights.device
+            or num_expert <= 0
+        ):
+            return None
+        mask_rows = router_mask.reshape(-1, num_expert)
+        if mask_rows.shape[0] == 0:
+            return None
+        weight_rows = router_weights.detach().reshape(-1, num_expert)
+        active = mask_rows.bool()
+        active_any = active.any(dim=0)
+        weights_f32 = weight_rows.to(dtype=torch.float32)
+        zero = torch.zeros((), dtype=torch.float32, device=weights_f32.device)
+        active_weights = torch.where(active, weights_f32.abs(), zero)
+        masses = active_weights.sum(dim=0, dtype=torch.float32)
+        # One host copy per observation: never-active experts are encoded as
+        # -1 on device and finite/overflow checks happen on the CPU result.
+        encoded = masses.masked_fill(~active_any, -1)
+        host_masses = encoded.cpu().numpy().flatten()
+        if not np.isfinite(host_masses).all():
+            return None
+        observations = {
+            ExpertKey(int(layer_id), expert_id): float(host_masses[expert_id])
+            for expert_id in range(num_expert)
+            if host_masses[expert_id] >= 0
+        }
+        return observations, int(mask_rows.shape[0])
+
+    def _observe_precision_policy(
+        self, layer_id, router_mask, router_weights, num_expert
+    ):
+        from moe_infinity.memory.adaptive_precision_policy import ExpertKey
+
+        metric = getattr(self.archer_config, "adaptive_hotness_metric", "count")
+        if metric == "router_mass":
+            routed = self._router_mass_observations(
+                layer_id, router_mask, router_weights, num_expert
+            )
+            if routed is None:
+                return
+            observations, tokens = routed
+        else:
+            precision_expert_count = (
+                torch.sum(router_mask.view((-1, num_expert)), dim=0)
+                .cpu()
+                .numpy()
+                .flatten()
+            )
+            precision_expert_list = (
+                np.arange(num_expert)
+                .astype(int)[precision_expert_count > 0]
+                .tolist()
+            )
+            observations = {
+                ExpertKey(layer_id, expert_id): int(
+                    precision_expert_count[expert_id]
+                )
+                for expert_id in precision_expert_list
+            }
+            tokens = int(router_mask.shape[0])
+        self.precision_policy.observe(observations, tokens=tokens)
+        if not self.precision_policy.epoch_due:
+            return
+        from moe_infinity.runtime.expert_precision import (
+            ExpertFormat,
+            ResidentGeneration,
+        )
+
+        metrics = self.expert_dispatcher.get_precision_metrics()
+        resident = {}
+        for row in metrics.get("resident_generation_entries", []):
+            if row["state"] != "active":
+                continue
+            logical_key = int(row["logical_expert_key"])
+            resident[ExpertKey(logical_key >> 32, logical_key & 0xFFFFFFFF)] = (
+                ResidentGeneration(
+                    ExpertFormat(row["format"]),
+                    int(row["aligned_bytes"]),
+                    int(row["generation"]),
+                    row["state"],
+                )
+            )
+        plan = self.precision_policy.plan(
+            resident=resident,
+            admission_candidates=set(observations),
+            transition_reserved_bytes=int(
+                metrics.get("transition_reserved_bytes", 0)
+            ),
+            workspace_bytes=int(metrics.get("workspace_bytes", 0)),
+        )
+        if self.expert_dispatcher.set_precision_targets(
+            self.precision_policy.as_native_targets(plan), plan.epoch
+        ):
+            self.precision_policy.commit(plan)
+
     def dispatch_local(
         self,
         layer_id,
@@ -709,60 +813,9 @@ class DistributedExpertExecutor:
                 expert_list = None
 
         if self.precision_policy is not None:
-            from moe_infinity.memory.adaptive_precision_policy import ExpertKey
-
-            precision_expert_count = (
-                torch.sum(router_mask.view((-1, num_expert)), dim=0)
-                .cpu()
-                .numpy()
-                .flatten()
+            self._observe_precision_policy(
+                layer_id, router_mask, router_weights, num_expert
             )
-            precision_expert_list = (
-                np.arange(num_expert)
-                .astype(int)[precision_expert_count > 0]
-                .tolist()
-            )
-            observations = {
-                ExpertKey(layer_id, expert_id): int(
-                    precision_expert_count[expert_id]
-                )
-                for expert_id in precision_expert_list
-            }
-            self.precision_policy.observe(
-                observations, tokens=int(router_mask.shape[0])
-            )
-            if self.precision_policy.epoch_due:
-                from moe_infinity.runtime.expert_precision import (
-                    ExpertFormat,
-                    ResidentGeneration,
-                )
-
-                metrics = self.expert_dispatcher.get_precision_metrics()
-                resident = {}
-                for row in metrics.get("resident_generation_entries", []):
-                    if row["state"] != "active":
-                        continue
-                    logical_key = int(row["logical_expert_key"])
-                    resident[
-                        ExpertKey(logical_key >> 32, logical_key & 0xFFFFFFFF)
-                    ] = ResidentGeneration(
-                        ExpertFormat(row["format"]),
-                        int(row["aligned_bytes"]),
-                        int(row["generation"]),
-                        row["state"],
-                    )
-                plan = self.precision_policy.plan(
-                    resident=resident,
-                    admission_candidates=set(observations),
-                    transition_reserved_bytes=int(
-                        metrics.get("transition_reserved_bytes", 0)
-                    ),
-                    workspace_bytes=int(metrics.get("workspace_bytes", 0)),
-                )
-                if self.expert_dispatcher.set_precision_targets(
-                    self.precision_policy.as_native_targets(plan), plan.epoch
-                ):
-                    self.precision_policy.commit(plan)
 
         router_mask, router_weights, trace_ids = self._apply_expert_drop(
             layer_id, router_mask, router_weights

@@ -1,6 +1,8 @@
 # Adaptive expert precision
 
-Adaptive precision is opt-in: `adaptive_expert_precision` defaults to `false`. `adaptive_hbm_budget_bytes` is measured in bytes. Controls include `adaptive_policy_epoch_tokens`, `adaptive_hotness_decay`, `adaptive_promotion_threshold`, `adaptive_demotion_threshold`, `adaptive_min_residency_epochs`, `adaptive_transition_cooldown_epochs`, `adaptive_variant_build`, and `adaptive_derivative_root`.
+Adaptive precision is opt-in: `adaptive_expert_precision` defaults to `false`. `adaptive_hbm_budget_bytes` is measured in bytes. Controls include `adaptive_policy_epoch_tokens`, `adaptive_hotness_metric`, `adaptive_hotness_decay`, `adaptive_promotion_threshold`, `adaptive_demotion_threshold`, `adaptive_min_residency_epochs`, `adaptive_transition_cooldown_epochs`, `adaptive_variant_build`, and `adaptive_derivative_root`.
+
+`adaptive_hotness_metric` defaults to `count` (active-expert counts per dispatch, unchanged). Opt-in `router_mass` hotness sums the absolute active gate weights per expert in float32, masks inactive weights, and divides by the flattened token count; fractional observations stay exact in the `Fraction` EMA, and selected experts with zero mass remain admission candidates. Unsupported mask/weight shapes and non-finite active weights skip that observation. The metric is validated when adaptive precision is enabled and does not add a new format.
 
 `ExpertResidencyManager` is the sole authority. Checkpoint storage, cached representation, and execution dtype are separate. SliceMoE and DynaExq are motivation only; no speedup is guaranteed.
 
