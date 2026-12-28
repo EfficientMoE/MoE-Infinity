@@ -224,6 +224,12 @@ class ArcherConfig:
         default=128,
         metadata={"help": "Tokens per adaptive policy epoch. Nonnegative."},
     )
+    adaptive_hotness_metric: str = field(
+        default="count",
+        metadata={
+            "help": "Adaptive hotness observation metric: 'count' (active-expert counts, default) or 'router_mass' (sum of abs active gate weights per expert in float32, divided by flattened tokens)."
+        },
+    )
     adaptive_hotness_decay: float = field(
         default=0.95,
         metadata={
@@ -560,6 +566,11 @@ class ArcherConfig:
             if not 0.0 < self.adaptive_hotness_decay <= 1.0:
                 raise ValueError(
                     "adaptive_hotness_decay must satisfy 0 < decay <= 1"
+                )
+            if self.adaptive_hotness_metric not in ("count", "router_mass"):
+                raise ValueError(
+                    "adaptive_hotness_metric must be 'count' or 'router_mass', "
+                    f"got {self.adaptive_hotness_metric!r}"
                 )
             if not (
                 0.0
