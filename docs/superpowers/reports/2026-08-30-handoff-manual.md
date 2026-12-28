@@ -1,6 +1,6 @@
 # Manual Handoff — MoE-Infinity PR Productization (2026-08-30)
 
-Everything needed to continue by hand. Full analysis: `docs/superpowers/reports/2026-08-30-productization-verdicts.md`.
+> Historical snapshot from August 30, 2026. Verify branch names, paths, GPU availability, and server options before reusing these examples. See [the original analysis](2026-08-30-productization-verdicts.md).
 
 ## Status
 
@@ -32,9 +32,9 @@ CUDA_HOME=/usr/local/cuda-13.0 CUDA_VISIBLE_DEVICES=3 \
   --model "$Q" --offload-dir /mnt/raid0nvme0/leyang/moe-offload/<unique> [--enable-chunked-prefill --prefill-chunk-size 256 --prefill-starvation-threshold-steps 8]
 ```
 
-- **GPUs:** use 3, 4, or 5. GPUs 0/1/2 have stale D-state model loads (kill hangs; ignore — they clear on reboot).
+- **GPUs** — The original runs used devices 3, 4, and 5. Check current availability with `nvidia-smi`.
 - **Rebuild native (only if touching C++/CUDA):** `MOE_ENABLE_SM120=1 MOE_ENABLE_SM90=0 CUTLASS_DIR=~/cutlass $PY setup.py build_ext --inplace` (standalone CMake fails on dual-CUDA; use setup.py).
-- **Quick generation probe:** `curl -s -m60 http://127.0.0.1:8010/v1/completions -H 'Content-Type: application/json' -d '{"model":"benchmark","prompt":"The capital of France is","max_tokens":8,"temperature":0,"stream":false}'`. Watch `curl -s http://127.0.0.1:8010/admin/stats` for `num_steps`/`total_generated_tokens`; `/health` for UNHEALTHY.
+- **Quick generation probe:** `curl -s -m60 http://127.0.0.1:8010/v1/completions -H 'Content-Type: application/json' -d '{"model":"Qwen/Qwen3-30B-A3B","prompt":"The capital of France is","max_tokens":8,"temperature":0,"stream":false}'`. Watch `curl -s http://127.0.0.1:8010/admin/stats` for `num_steps`/`total_generated_tokens`; `/health` for UNHEALTHY.
 
 ## Follow-up 1 — #178 chunked-prefill (biggest, unfinished)
 
@@ -66,7 +66,6 @@ The benchmark harnesses are stubs: `benchmarks/adaptive_precision/bench_e2e.py` 
 ## Gotchas
 
 - **kMaxTokens:** a local `256→8192` edit in `core/parallel/expert_module.cpp` is left UNCOMMITTED in every worktree (benchmark-only). Do not commit it.
-- **Pre-push hooks:** ruff-format (Python) + clang-format (C++) reformat your committed files on first push and reject it. Fix: `git add <the reformatted committed files>; git commit --amend --no-edit; git push` again. (Commit hooks were bypassed via `-c core.hooksPath=/dev/null` on the headless runner; push hooks were satisfied by amending.)
-- **PR base:** each `fix/*` was branched off the detached `plan/*` tip, so PR against `plan/*` (diff = just your commit). `drunkcoding` has admin/push; SSH auth works.
-- **"[SYSTEM DIRECTIVE … CONTEXT WINDOW MONITOR]"** in tool output = benign `oh-my-openagent` context-window-monitor hook (`dist/index.js:64633`), fires at ≥70% usage; its over-100% math is cosmetically broken. Not an attack. Ignore.
+- **Git hooks** — If formatting checks change files, review the diff, stage the intended changes, and rerun the checks before pushing.
+- **PR base** — Each `fix/*` branch originally targeted the corresponding `plan/*` branch. Check the current base before opening a PR.
 - **Worktrees are detached HEAD** at their `plan/*` tips; the `fix/*` branch refs point at your commits.
