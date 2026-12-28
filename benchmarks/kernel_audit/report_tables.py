@@ -84,18 +84,28 @@ def expert_layer_time_table(df):
 
 def kernel_diag_table(df, sizes=("b1", "12K", "200K")):
     lines = [
-        "| model | point | impl | t (µs) | grid (main kernel) | waves | warps active % | tensor pipe % | DRAM BW % | DRAM bytes / ideal | L2 hit % |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| model | point | impl | t (µs) | compute peak % | roofline % | bound | grid (main kernel) | waves | warps active % | tensor pipe % | DRAM BW % | DRAM bytes / ideal | L2 hit % |",
+        "|" + "---|" * 14,
     ]
     for m in MODEL_ORDER:
         for s in sizes:
-            for impl in (production_expert_impl(m), "cublas_ref"):
+            # Include the BF16 control even for models served in FP4 or FP8.
+            for impl in dict.fromkeys(
+                (
+                    production_expert_impl(m),
+                    "cutlass_fused",
+                    "cutlass_fused_act",
+                    "cublas_ref",
+                )
+            ):
                 r = df[(df.model == m) & (df["size"] == s) & (df.impl == impl)]
                 if not len(r):
                     continue
                 r = r.iloc[0]
                 lines.append(
-                    f"| {m} | {s} (M={int(r.m_M)}) | {impl} | {r.t_med_us:.0f} | {r.main_grid:.0f} | {r.main_waves:.2f} | "
+                    f"| {m} | {s} (M={int(r.m_M)}) | {impl} | {r.t_med_us:.0f} | "
+                    f"{r.compute_pct:.1f} | {r.roof_pct:.1f} | {r.bound} | "
+                    f"{r.main_grid:.0f} | {r.main_waves:.2f} | "
                     f"{r.warps_pct:.0f} | {r.tensor_pct:.0f} | {r.dram_pct:.0f} | {r.amp:.2f} | {r.l2_hit:.0f} |"
                 )
     return "\n".join(lines)
