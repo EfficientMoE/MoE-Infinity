@@ -3,6 +3,8 @@
 
 import random
 
+import pytest
+
 from benchmarks.adaptive_precision.bench_e2e import (
     MEASURED_REPETITIONS,
     MeasurementBundle,
@@ -20,6 +22,7 @@ from benchmarks.adaptive_precision.bench_transfer import (
     aligned_bytes,
 )
 from benchmarks.adaptive_precision.report import (
+    evaluate_performance_gate,
     evaluate_release_gate,
     validate_run,
 )
@@ -93,11 +96,29 @@ def _synthetic_bundle():
     )
 
 
+def _measured_rows():
+    rows = derive_rows(_synthetic_bundle())
+    quality = {
+        "canonical": {"perplexity": 3.0, "greedy_agreement": 1.0},
+        "static_low": {"perplexity": 3.01, "greedy_agreement": 0.995},
+        "adaptive": {"perplexity": 3.005, "greedy_agreement": 0.996},
+    }
+    for row in rows:
+        row["evidence"] = "measured"
+        row["quality"] = dict(quality[row["mode"]])
+    return rows
+
+
 def test_derive_rows_emits_five_valid_rows_per_arm():
     rows = derive_rows(_synthetic_bundle())
     assert len(rows) == 3 * MEASURED_REPETITIONS
     for row in rows:
         validate_run(row)
+        assert row["evidence"] == "replay"
+        assert row["quality"] == {
+            "perplexity": None,
+            "greedy_agreement": None,
+        }
     for mode in ("canonical", "static_low", "adaptive"):
         assert sum(1 for row in rows if row["mode"] == mode) == 5
 
@@ -124,12 +145,289 @@ def test_adaptive_h2d_between_static_low_and_canonical():
         assert not arm.fallback_counts
 
 
-def test_release_gate_passes_on_derived_rows():
+def test_replay_rows_pass_performance_gate_but_fail_release_gate():
     rows = derive_rows(_synthetic_bundle())
+    performance = evaluate_performance_gate(rows)
+    assert performance == {"performance_gate": "pass", "reasons": []}
     report = evaluate_release_gate(rows)
+    assert report["performance_gate"] == "pass"
+    assert report["release_gate"] == "fail"
+    assert "measured_evidence_required" in report["reasons"]
+    assert "missing_quality" in report["reasons"]
+    assert len(report["quality_attestation_sha256"]) == 64
+
+
+def test_release_gate_passes_on_measured_rows():
+    report = evaluate_release_gate(_measured_rows())
     assert report["release_gate"] == "pass"
     assert report["reasons"] == []
+    assert report["performance_gate"] == "pass"
     assert len(report["quality_attestation_sha256"]) == 64
+
+
+def test_release_gate_rejects_replay_evidence_even_with_measured_quality():
+    rows = _measured_rows()
+    rows[0]["evidence"] = "replay"
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert "measured_evidence_required" in report["reasons"]
+
+
+def test_legacy_rows_are_readable_but_release_ineligible():
+    rows = derive_rows(_synthetic_bundle())
+    for row in rows:
+        row.pop("evidence")
+        row["quality"] = {"perplexity": 0.0, "greedy_agreement": 1.0}
+        validate_run(row)
+    performance = evaluate_performance_gate(rows)
+    assert performance["performance_gate"] == "pass"
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert "measured_evidence_required" in report["reasons"]
+    assert "invalid_quality" in report["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (
+            lambda row: row.__setitem__("checkpoint_fingerprint", "e" * 64),
+            "mixed_checkpoint",
+        ),
+        (
+            lambda row: row.__setitem__("model", "other-model"),
+            "mixed_model",
+        ),
+        (
+            lambda row: row["workload"].__setitem__("seed", 8),
+            "mixed_workload",
+        ),
+        (
+            lambda row: row["hardware"].__setitem__("device_name", "other"),
+            "mixed_hardware",
+        ),
+        (
+            lambda row: row["software"].__setitem__("torch", "other"),
+            "mixed_software",
+        ),
+        (
+            lambda row: row.__setitem__("converter_version", "other"),
+            "mixed_converter",
+        ),
+        (
+            lambda row: row.__setitem__("quality_attestation_sha256", "f" * 64),
+            "mixed_attestation",
+        ),
+    ],
+)
+def test_release_gate_rejects_mixed_run_context(mutate, reason):
+    rows = _measured_rows()
+    mutate(rows[0])
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert reason in report["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (
+            lambda row: row["quality"].__setitem__("greedy_agreement", True),
+            "invalid_quality",
+        ),
+        (
+            lambda row: row["quality"].__setitem__("perplexity", float("nan")),
+            "invalid_quality",
+        ),
+        (
+            lambda row: row["quality"].__setitem__("greedy_agreement", 1.5),
+            "invalid_quality",
+        ),
+        (
+            lambda row: row["quality"].__setitem__("greedy_agreement", None),
+            "missing_quality",
+        ),
+    ],
+)
+def test_release_gate_rejects_invalid_or_missing_quality(mutate, reason):
+    rows = _measured_rows()
+    mutate(rows[0])
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert reason in report["reasons"]
+
+
+def test_release_gate_checks_per_arm_greedy_agreement():
+    rows = _measured_rows()
+    for row in rows:
+        if row["mode"] == "static_low":
+            row["quality"]["greedy_agreement"] = 0.98
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert "greedy_agreement_below_threshold" in report["reasons"]
+
+
+def test_release_gate_checks_median_perplexity_against_canonical():
+    rows = _measured_rows()
+    rows[0]["quality"]["perplexity"] = 20.0
+    assert evaluate_release_gate(rows)["release_gate"] == "pass"
+    for row in rows:
+        if row["mode"] == "adaptive":
+            row["quality"]["perplexity"] = 3.04
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert "perplexity_regression" in report["reasons"]
+
+
+def test_release_gate_requires_five_repetitions_per_arm():
+    rows = _measured_rows()
+    rows.pop(1)
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert report["performance_gate"] == "fail"
+    assert "five_repetitions_required" in report["reasons"]
+
+
+def test_gates_reject_unknown_mode():
+    rows = _measured_rows()
+    rows[0]["mode"] = "unknown"
+    with pytest.raises(ValueError):
+        validate_run(rows[0])
+    assert evaluate_performance_gate(rows) == {
+        "performance_gate": "fail",
+        "reasons": ["invalid_row"],
+    }
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert report["performance_gate"] == "fail"
+    assert report["reasons"] == ["invalid_row"]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda row: row.pop("policy"),
+        lambda row: row.__setitem__("policy", None),
+        lambda row: row.__setitem__("policy", []),
+        lambda row: row.__setitem__("policy", {}),
+        lambda row: row["policy"].pop("fallback_counts"),
+        lambda row: row["policy"].__setitem__("fallback_counts", None),
+        lambda row: row["policy"].__setitem__("fallback_counts", []),
+    ],
+)
+def test_gates_reject_missing_or_invalid_policy(mutate):
+    rows = _measured_rows()
+    mutate(rows[0])
+    with pytest.raises(ValueError):
+        validate_run(rows[0])
+    assert evaluate_performance_gate(rows) == {
+        "performance_gate": "fail",
+        "reasons": ["invalid_row"],
+    }
+    assert "invalid_row" in evaluate_release_gate(rows)["reasons"]
+
+
+def test_missing_quality_field_is_labelled_invalid_row():
+    rows = _measured_rows()
+    rows[0].pop("quality")
+    with pytest.raises(ValueError):
+        validate_run(rows[0])
+    assert evaluate_performance_gate(rows) == {
+        "performance_gate": "fail",
+        "reasons": ["invalid_row"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("block", "key", "value"),
+    [
+        ("memory", "budget_bytes", -1),
+        ("memory", "peak_accounted_bytes", float("inf")),
+        ("transfer", "h2d_payload_bytes", -1),
+        ("transfer", "h2d_transfers", float("nan")),
+        ("transfer", "exposed_fetch_seconds", -0.1),
+        ("latency", "ttft_ms", float("inf")),
+        ("latency", "tpot_ms_p50", -1.0),
+        ("latency", "tpot_ms_p90", float("nan")),
+        ("latency", "tpot_ms_p99", -1.0),
+        ("throughput", "decode_tokens_per_second", -1.0),
+    ],
+)
+def test_gates_reject_negative_or_nonfinite_metrics(block, key, value):
+    rows = _measured_rows()
+    rows[0][block][key] = value
+    with pytest.raises(ValueError):
+        validate_run(rows[0])
+    assert evaluate_performance_gate(rows) == {
+        "performance_gate": "fail",
+        "reasons": ["invalid_row"],
+    }
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert report["performance_gate"] == "fail"
+    assert "invalid_row" in report["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("checkpoint_fingerprint", "g" * 64),
+        ("quality_attestation_sha256", "z" * 64),
+        ("checkpoint_fingerprint", "a" * 63),
+        ("quality_attestation_sha256", "b" * 65),
+    ],
+)
+def test_gates_reject_malformed_digests(key, bad):
+    rows = _measured_rows()
+    rows[0][key] = bad
+    with pytest.raises(ValueError):
+        validate_run(rows[0])
+    assert evaluate_performance_gate(rows) == {
+        "performance_gate": "fail",
+        "reasons": ["invalid_row"],
+    }
+    assert "invalid_row" in evaluate_release_gate(rows)["reasons"]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "reason"),
+    [
+        (
+            lambda rows: rows[-1].__setitem__("format", "wrong"),
+            "mixed_format",
+        ),
+        (
+            lambda rows: rows[-1]["memory"].__setitem__(
+                "peak_torch_allocated_bytes", True
+            ),
+            "invalid_row",
+        ),
+        (
+            lambda rows: rows[-1]["policy"].__setitem__("promotions", False),
+            "invalid_row",
+        ),
+        (
+            lambda rows: rows[-1]["latency"].__setitem__("tpot_ms_p99", 0.0),
+            "invalid_row",
+        ),
+    ],
+)
+def test_release_gate_rejects_invalid_measured_row_details(mutate, reason):
+    rows = _measured_rows()
+    mutate(rows)
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert reason in report["reasons"]
+
+
+def test_release_gate_rejects_nonpositive_measured_tpot():
+    rows = _measured_rows()
+    rows[-1]["latency"].update(
+        tpot_ms_p50=0.0, tpot_ms_p90=0.0, tpot_ms_p99=0.0
+    )
+    report = evaluate_release_gate(rows)
+    assert report["release_gate"] == "fail"
+    assert "invalid_row" in report["reasons"]
 
 
 def test_static_low_never_charges_bf16_when_fp8_available():
