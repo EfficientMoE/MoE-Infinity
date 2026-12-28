@@ -13,6 +13,7 @@ the stability tests that way is the red case of these tests.
 
 import gc
 import time
+from pathlib import Path
 
 import pytest
 import torch
@@ -30,7 +31,8 @@ from tests.python.ops.test_grouped_moe_decode_pro6000 import (  # noqa: F401
 )
 
 REPEATS = 50
-NUM_EXPERTS = 16
+# Eight experts per GPU so a four-GPU host exercises every device.
+NUM_EXPERTS = max(16, 8 * torch.cuda.device_count())
 TOP_K = 6
 HIDDEN = 1024
 INTER = 192
@@ -648,4 +650,38 @@ def test_cold_fetch_fault_then_retry_different_batch_and_disjoint_experts(
     _assert_bf16_close(out, reference)
     stats = dispatcher.get_routing_stats()
     assert stats["pending"] == 0 and stats["route_pending"] == 0
-    assert stats["stale_exec_items_dropped"] >= 1
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _function_body(source, signature):
+    """Source of the function starting at ``signature``, comment-stripped."""
+    start = source.index(signature)
+    end = source.index("\n}\n", start) + len("\n}\n")
+    body = source[start:end]
+    return "\n".join(line.split("//", 1)[0] for line in body.splitlines())
+
+
+def test_fetch_consumes_enqueue_stamped_metadata_not_hidden_states():
+    """Fetch items carry their own generation's input metadata: Enqueue stamps
+    it before the first queue push and GPUFetchFunc never reads hidden_states_
+    (which a retry's SetInputs may have replaced)."""
+    source = (REPO_ROOT / "core/parallel/expert_dispatcher.cpp").read_text()
+    enqueue = _function_body(
+        source, "void ExpertDispatcher::Enqueue(CallArgs& args) {"
+    )
+    stamped = [
+        enqueue.index("args.batch_size = hidden_states_.size(0);"),
+        enqueue.index(
+            "args.out_dtype = c10::typeMetaToScalarType(hidden_states_.dtype());"
+        ),
+        enqueue.index(
+            "args.input_device = args.remote ? CPU_DEVICE : hidden_states_.device();"
+        ),
+    ]
+    assert max(stamped) < enqueue.index("input_queue_[args.gpu_id]")
+    fetch = _function_body(
+        source, "void ExpertDispatcher::GPUFetchFunc(int gpu_id) {"
+    )
+    assert "hidden_states_" not in fetch

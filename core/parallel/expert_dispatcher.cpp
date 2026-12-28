@@ -2346,9 +2346,28 @@ void ExpertDispatcher::GroupedExec(ExecArgs& args, int gpu_id,
     // evict and a retry cannot reuse nodes while the kernel is still reading.
     cudaError_t sync_status = cudaStreamSynchronize(stream);
     if (sync_status != cudaSuccess) {
+      // Stream drain failed: fall back to draining the whole device so no
+      // in-flight kernel can still read weights whose leases are released.
+      cudaSetDevice(gpu_id);
+      cudaError_t device_status = cudaDeviceSynchronize();
+      if (device_status != cudaSuccess) {
+        // Neither the stream nor the device can be drained. Releasing leases
+        // or restoring IDLE would let another admission evict weights the GPU
+        // may still be reading, so keep every lease and the node state held:
+        // quarantine retirement and reject retries until the dispatcher is
+        // recreated (SetInputs).
+        DLOG_ERROR(
+            "ExpertDispatcher::GroupedExec: cudaStreamSynchronize failed: ",
+            cudaGetErrorString(sync_status), "; cudaDeviceSynchronize failed: ",
+            cudaGetErrorString(device_status));
+        retirement_quarantined_.store(true, std::memory_order_release);
+        FailDispatch(generation, std::current_exception());
+        return;
+      }
       DLOG_ERROR(
           "ExpertDispatcher::GroupedExec: cudaStreamSynchronize failed: ",
-          cudaGetErrorString(sync_status));
+          cudaGetErrorString(sync_status),
+          "; drained with cudaDeviceSynchronize");
     }
     for (ExecArgs& m : members) {
       if (m.transfer_event != nullptr) {
@@ -2566,6 +2585,9 @@ void ExpertDispatcher::SetInputs(const torch::Tensor& hidden_states,
   // exec worker is still reading the old inputs (see input_lifetime_mutex_).
   // Lock order: input_lifetime_mutex_ -> accum_mutex_ -> route_state_mutex_.
   std::unique_lock<std::shared_mutex> input_lock(input_lifetime_mutex_);
+  TORCH_CHECK(!retirement_quarantined_.load(std::memory_order_acquire),
+              "SetInputs: an irrecoverable CUDA sync failure quarantined the "
+              "previous dispatch's leases; recreate the dispatcher");
   if (failed_generation_.load(std::memory_order_acquire) != 0 &&
       final_hidden_states_.defined()) {
     c10::cuda::CUDAGuard previous(final_hidden_states_.device());

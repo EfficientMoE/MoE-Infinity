@@ -652,6 +652,10 @@ class ExpertDispatcher : public base::noncopyable {
   std::exception_ptr route_error_;
   std::atomic<std::uint64_t> current_generation_{0};
   std::atomic<std::uint64_t> failed_generation_{0};
+  // Set when a failed grouped dispatch could not be drained by either
+  // cudaStreamSynchronize or cudaDeviceSynchronize: leases stay held and
+  // SetInputs refuses further retries until the dispatcher is recreated.
+  std::atomic<bool> retirement_quarantined_{false};
   std::atomic<int> dispatch_fault_for_test_{0};
   std::vector<int> last_active_experts_;
   std::vector<int> last_routed_experts_;
