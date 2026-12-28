@@ -1822,14 +1822,6 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
               output_tensor, token_indices, expert_idx, router_weight_,
               accum_slot_index_, accum_slots_, accum_slot_count_,
               c10::cuda::getCurrentCUDAStream(acc_device_index).stream());
-          if (acc_device_index == gpu_id) {
-            // The store ran on exec_stream; keep the slot memory from being
-            // reused (by the next dispatch) before it completes.
-            const auto exec =
-                c10::cuda::getStreamFromExternal(exec_stream, gpu_id).unwrap();
-            accum_slots_.record_stream(exec);
-            accum_slot_index_.record_stream(exec);
-          }
         } else if (batch_size == 1) {
           output_tensor = output_tensor.to(torch::kFloat32);
           // index_add_ accumulates with atomics, so it is race-free against
@@ -1867,6 +1859,19 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
                 std::string("OutputFunc: cross-device accumulate ordering "
                             "failed: ") +
                 cudaGetErrorString(acc_status));
+          }
+        }
+        {
+          // Record on the actual accumulator stream, including peer output.
+          const auto exec =
+              c10::cuda::getCurrentCUDAStream(acc_device).unwrap();
+          router_weight_.record_stream(exec);
+          router_mask_.record_stream(exec);
+          if (accum_slots_.defined()) {
+            accum_slots_.record_stream(exec);
+            accum_slot_index_.record_stream(exec);
+          } else {
+            final_hidden_states_.record_stream(exec);
           }
         }
 
@@ -1977,9 +1982,12 @@ void ExpertDispatcher::SetDeterministicAccum(bool enabled,
 }
 
 // Builds the slot state of the dispatch SetInputs is preparing (accumulator
-// device current, caller stream current). Everything here is enqueued on the
-// caller stream before the input-ready event is recorded, so the exec streams
-// that wait on that event see a zero-filled buffer and the rank table.
+// device current, caller stream current, accum_mutex_ held by the caller:
+// replacing accum_slots_/accum_slot_index_ must be serialized with OutputFunc
+// and GroupedExec writers of a failed or superseded generation).
+// Everything here is enqueued on the caller stream before the input-ready
+// event is recorded, so the exec streams that wait on that event see a
+// zero-filled buffer and the rank table.
 //
 // R (slots per token) is an upper bound, not the exact maximum number of
 // active experts per token: the exact value needs a device-to-host read of the
@@ -2034,7 +2042,6 @@ void ExpertDispatcher::BuildAccumSlots(const torch::Tensor& hidden_states,
     // Counts tokens whose mask is wider than the hint, on the device (no host
     // read here; get_routing_stats reads it).
     if (accum_overflow_cached_device_ != device) {
-      std::lock_guard<std::mutex> lock(accum_mutex_);
       auto& entry = accum_overflow_dev_[device];
       if (!entry.defined()) {
         entry = torch::zeros({1}, options.dtype(torch::kLong));
@@ -2153,10 +2160,8 @@ bool ExpertDispatcher::GroupedEligible(const ExpertNodePtr& expert_node,
       !grouped_moe_decode_pro6000_supported(tokens, hidden, inter)) {
     return false;
   }
-  const int top_k = grouped_top_k_.load(std::memory_order_acquire);
-  const int64_t kcap = top_k > 0 ? std::min(top_k, num_experts_) : num_experts_;
-  // Activation workspace [tokens * kcap, inter] bf16.
-  return tokens * kcap * inter * 2 <= (int64_t(1) << 30);
+  // Every expert can occupy a row for each token, regardless of top-k.
+  return tokens * num_experts_ * inter * 2 <= (int64_t(1) << 30);
 }
 
 void ExpertDispatcher::FlushGroupedExperts() {
@@ -2256,13 +2261,22 @@ void ExpertDispatcher::GroupedExec(ExecArgs& args, int gpu_id,
                                    table, inter, kcap, final_hidden_states_,
                                    false, stream, accum_slots_,
                                    accum_slot_index_, accum_slot_count_);
-        if (accum_slots_.defined()) {
-          // The kernel stores into the slots on `stream`: keep their memory
-          // from being reused before it completes.
+        {
+          // The kernel stores into the slots (slot mode) or atomically adds
+          // into final_hidden_states_ (atomic mode) on `stream`: keep that
+          // memory from being reused before it completes, especially when a
+          // later retry's SetInputs replaces it after a failed dispatch.
           const auto exec =
               c10::cuda::getStreamFromExternal(stream, gpu_id).unwrap();
-          accum_slots_.record_stream(exec);
-          accum_slot_index_.record_stream(exec);
+          hidden_states_.record_stream(exec);
+          router_mask_.record_stream(exec);
+          router_weight_.record_stream(exec);
+          if (accum_slots_.defined()) {
+            accum_slots_.record_stream(exec);
+            accum_slot_index_.record_stream(exec);
+          } else {
+            final_hidden_states_.record_stream(exec);
+          }
         }
 
         cudaEvent_t output_done = AcquireCompletionEvent(gpu_id);
@@ -2447,6 +2461,8 @@ torch::Tensor ExpertDispatcher::WaitHiddenStates() {
   std::exception_ptr route_error;
   std::vector<CompletionEventRecord> events;
   {
+    // Wait for any writer that passed its stale check before FailDispatch.
+    std::lock_guard<std::mutex> writer_lock(accum_mutex_);
     std::lock_guard<std::mutex> state_lock(route_state_mutex_);
     route_error.swap(route_error_);
     auto it = completion_events_.begin();
@@ -2528,14 +2544,6 @@ void ExpertDispatcher::SetInputs(const torch::Tensor& hidden_states,
   TORCH_CHECK(!route_pending_.load(std::memory_order_acquire) &&
                   pending_.load(std::memory_order_acquire) == 0,
               "SetInputs: previous dispatch is still active");
-  current_generation_.store(
-      dispatch_generation_.fetch_add(1, std::memory_order_acq_rel) + 1,
-      std::memory_order_release);
-  failed_generation_.store(0, std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> lock(route_state_mutex_);
-    route_error_ = nullptr;
-  }
   // Everything below belongs to the device that holds hidden_states: the
   // accumulator, the zero index and the input-ready event are created with that
   // device current, and the event is recorded on that device's current stream.
@@ -2549,31 +2557,47 @@ void ExpertDispatcher::SetInputs(const torch::Tensor& hidden_states,
   c10::cuda::CUDAGuard device_guard(device);
   auto options =
       torch::TensorOptions().dtype(torch::kFloat32).device(CUDA_DEVICE(device));
-  hidden_states_ = hidden_states;
-  // router_mask_ / router_weight_ must be on the accumulator device: the
-  // weighting and index_add_ in OutputFunc mix them with the accumulator.
-  router_mask_ =
-      (router_mask.is_cuda() && router_mask.device().index() != device)
-          ? router_mask.to(CUDA_DEVICE(device))
-          : router_mask;
-  router_weight_ =
-      (router_weight.is_cuda() && router_weight.device().index() != device)
-          ? router_weight.to(CUDA_DEVICE(device))  // this can be float32
-          : router_weight;
-  // Slot buffer + rank table (or none: atomic path), enqueued on the caller
-  // stream before the input-ready event below.
-  BuildAccumSlots(hidden_states, device);
-  // Slot mode: WaitHiddenStates' reduction overwrites the accumulator, so it
-  // needs no zero fill; the atomic path accumulates into zeros.
-  // By shape, not empty_like: the reduction kernel needs a contiguous
-  // accumulator whatever strides hidden_states has.
-  final_hidden_states_ = accum_slots_.defined()
-                             ? torch::empty(hidden_states.sizes(), options)
-                             : torch::zeros_like(hidden_states, options);
   {
+    // FailDispatch clears pending_ without waiting for OutputFunc/GroupedExec
+    // writers of the failed generation to leave their accumulation section.
+    // Switch the generation and replace the slot/accumulator tensors under
+    // accum_mutex_ so a writer either finishes against the old generation's
+    // tensors (and records their streams) or sees the generation stale and
+    // drops its output; it can never write into the retry's tensors.
+    // Lock order: accum_mutex_ first, then route_state_mutex_ (same as
+    // OutputFunc and GroupedExec).
+    std::lock_guard<std::mutex> lock(accum_mutex_);
+    current_generation_.store(
+        dispatch_generation_.fetch_add(1, std::memory_order_acq_rel) + 1,
+        std::memory_order_release);
+    failed_generation_.store(0, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> state_lock(route_state_mutex_);
+      route_error_ = nullptr;
+    }
+    hidden_states_ = hidden_states;
+    // router_mask_ / router_weight_ must be on the accumulator device: the
+    // weighting and index_add_ in OutputFunc mix them with the accumulator.
+    router_mask_ =
+        (router_mask.is_cuda() && router_mask.device().index() != device)
+            ? router_mask.to(CUDA_DEVICE(device))
+            : router_mask;
+    router_weight_ =
+        (router_weight.is_cuda() && router_weight.device().index() != device)
+            ? router_weight.to(CUDA_DEVICE(device))  // this can be float32
+            : router_weight;
+    // Slot buffer + rank table (or none: atomic path), enqueued on the caller
+    // stream before the input-ready event below. Caller holds accum_mutex_.
+    BuildAccumSlots(hidden_states, device);
+    // Slot mode: WaitHiddenStates' reduction overwrites the accumulator, so it
+    // needs no zero fill; the atomic path accumulates into zeros.
+    // By shape, not empty_like: the reduction kernel needs a contiguous
+    // accumulator whatever strides hidden_states has.
+    final_hidden_states_ = accum_slots_.defined()
+                               ? torch::empty(hidden_states.sizes(), options)
+                               : torch::zeros_like(hidden_states, options);
     // Created on the caller stream before the input-ready event, which every
     // exec stream waits on before its first use.
-    std::lock_guard<std::mutex> lock(accum_mutex_);
     auto& zero_index = zero_index_[device];
     if (!zero_index.defined()) {
       zero_index = torch::zeros({1}, options.dtype(torch::kLong));

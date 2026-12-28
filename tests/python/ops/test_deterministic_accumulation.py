@@ -12,6 +12,7 @@ the stability tests that way is the red case of these tests.
 """
 
 import gc
+import time
 
 import pytest
 import torch
@@ -504,3 +505,95 @@ def test_failed_dispatch_leaves_no_slot_state_for_the_next(native_moe, fault):
 
     after = _run(dispatcher, x, mask, weights)
     assert torch.allclose(after, good, rtol=1e-5, atol=1e-5)
+
+
+@requires_cuda
+@requires_grouped
+def test_grouped_hint_overflow_matches_reference(slot_moe):
+    """A token with more active experts than the top-k hint still activates
+    correctly in the grouped kernel: the activation workspace is addressed by
+    (expert table row, token-list position), not by the token's expert rank,
+    so it cannot overrun when the hint is smaller than the mask."""
+    torch.cuda.set_device(0)
+    tokens = 7
+    gen = torch.Generator().manual_seed(34)
+    _, dispatcher, _ = slot_moe(NUM_EXPERTS, HIDDEN, INTER, gen)
+    allowed = [e for e in range(NUM_EXPERTS) if _home_device(e) == 0]
+    x = torch.randn(tokens, HIDDEN, generator=gen).bfloat16().cuda()
+    mask, weights = _masked_routing(tokens, allowed, NUM_EXPERTS, TOP_K, gen)
+    dispatcher.set_grouped_decode(True, 2)  # hint 2, mask has TOP_K=6
+    dispatcher.set_deterministic_accum(True)
+    _run(dispatcher, x, mask, weights)  # cold: fetched per-expert
+    assert dispatcher.get_routing_stats()["grouped_batches"] == 0
+    out = _run(dispatcher, x, mask, weights)  # resident: grouped
+    stats = dispatcher.get_routing_stats()
+    active = mask.any(0).nonzero().squeeze(1).tolist()
+    assert stats["grouped_batches"] >= 1
+    assert stats["grouped_experts"] == len(active)
+    assert stats["accum_slot_dispatches"] >= 2
+    assert stats["accum_slot_overflow"] > 0
+
+    dispatcher.set_grouped_decode(False, TOP_K)  # per-expert reference
+    reference = _run(dispatcher, x, mask, weights)
+    scale = reference.abs().max()
+    assert (out - reference).abs().max() <= 4 * 2**-8 * scale
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "grouped", [False, pytest.param(True, marks=requires_grouped)]
+)
+@pytest.mark.parametrize("fault", ["exec", "completion_event"])
+def test_failed_dispatch_retry_does_not_replace_slots_under_a_writer(
+    native_moe, grouped, fault
+):
+    """FailDispatch clears pending_ while a writer of the failed generation may
+    still hold accum_mutex_. The retry's SetInputs must switch generation and
+    replace the slot/accumulator tensors only after that writer is done, and
+    the writer's GPU work must keep its tensors alive until it completes."""
+    torch.cuda.set_device(0)
+    tokens = 3
+    gen = torch.Generator().manual_seed(35)
+    dispatcher, _ = native_moe(NUM_EXPERTS, HIDDEN, INTER, gen)
+    dispatcher.set_grouped_decode(grouped, TOP_K)
+    allowed = [e for e in range(NUM_EXPERTS) if _home_device(e) == 0]
+    assert len(allowed) >= 8
+    x = torch.randn(tokens, HIDDEN, generator=gen).bfloat16().cuda()
+
+    def routing(experts):
+        mask = torch.zeros(tokens, NUM_EXPERTS, dtype=torch.bool)
+        mask[:, experts] = True
+        mask = mask.cuda()
+        return mask, (mask.float() * 0.25).to(torch.bfloat16)
+
+    failed = allowed[:4]
+    retried = allowed[4:8]
+    warm_mask, warm_weights = routing(allowed[:8])
+    _run(dispatcher, x, warm_mask, warm_weights)  # make both sets resident
+    retry_mask, retry_weights = routing(retried)
+    reference = _run(dispatcher, x, retry_mask, retry_weights)
+    before = dispatcher.get_routing_stats()
+    assert before["accum_slot_dispatches"] >= 2
+    fail_mask, fail_weights = routing(failed)
+
+    dispatcher.set_deterministic_accum(True)
+    dispatcher._set_dispatch_fault_for_test(fault)
+    dispatcher.set_inputs(x, fail_mask, fail_weights)
+    dispatcher.dispatch_experts(0)
+    with pytest.raises(RuntimeError, match=f"injected {fault} failure"):
+        dispatcher.wait_expert()
+    # Retry immediately, without synchronizing or sleeping: workers of the
+    # failed generation may still be inside OutputFunc/GroupedExec.
+    dispatcher.set_inputs(x, retry_mask, retry_weights)
+    dispatcher.dispatch_experts(0)
+    out = dispatcher.wait_expert().clone()
+    torch.cuda.synchronize()
+    time.sleep(0.2)  # retirement returns the failed generation's experts
+    assert torch.allclose(out, reference, rtol=1e-5, atol=1e-5)
+    after = dispatcher.get_routing_stats()
+    assert after["pending"] == 0 and after["route_pending"] == 0
+    if grouped:
+        assert after["grouped_batches"] > before["grouped_batches"]
+        assert after["grouped_experts"] >= (
+            before["grouped_experts"] + len(retried)
+        )

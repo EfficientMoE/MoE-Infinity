@@ -693,7 +693,11 @@ class ExpertDispatcher : public base::noncopyable {
   // Deterministic accumulation (see SetDeterministicAccum). The slot state is
   // rebuilt by every SetInputs and only valid for that generation; a failed
   // dispatch leaves nothing the next one can read because the next SetInputs
-  // replaces (zero-fills) it.
+  // replaces (zero-fills) it. SetInputs holds accum_mutex_ while it switches
+  // the generation and replaces accum_slots_/accum_slot_index_/
+  // final_hidden_states_, so it is serialized with OutputFunc/GroupedExec
+  // writers (which hold accum_mutex_ before touching them; lock order is
+  // accum_mutex_ -> route_state_mutex_).
   std::atomic<bool> det_accum_enabled_{true};
   std::atomic<std::int64_t> det_accum_budget_bytes_{256LL << 20};
   // [T, rows, H] fp32 on the accumulator device. rows == R, or R + 1 when R is
@@ -722,6 +726,7 @@ class ExpertDispatcher : public base::noncopyable {
   std::atomic<std::int64_t> accum_atomic_dispatches_{0};
   std::atomic<std::int64_t> accum_slot_last_bytes_{0};
   std::atomic<std::int64_t> accum_slot_peak_bytes_{0};
+  // Caller holds accum_mutex_.
   void BuildAccumSlots(const torch::Tensor& hidden_states, int device);
   void ReduceAccumSlots(int device, cudaStream_t caller_stream);
 };

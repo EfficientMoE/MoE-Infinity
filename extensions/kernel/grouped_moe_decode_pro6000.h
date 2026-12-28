@@ -29,8 +29,10 @@
 //   expert_table  [n, 4]  int64 on the device: {gate*, up*, down*, expert_id}
 //                         gate/up [I, H], down [H, I], contiguous bf16
 //   out           [T, H]  float32, accumulated into (+=), stride(1) == 1
-//   kcap          upper bound on routed experts per token (top-k); it sizes
-//                 the [T * kcap, I] activation workspace.
+//   kcap          upper bound on routed experts per token (top-k); kept for
+//                 the launch-config heuristic. The activation workspace is
+//                 [n * T, I] (one T-row block per table entry), so it is
+//                 safe when a token's mask is wider than kcap.
 //   zero_out      zero `out` inside the first launch instead of accumulating.
 //   slots, slot_rank, slot_count   (optional; slot mode, undefined = off)
 //                 Deterministic accumulation: instead of atomicAdd into `out`,
