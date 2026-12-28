@@ -1,6 +1,7 @@
 # Copyright (c) EfficientMoE.
 # SPDX-License-Identifier: Apache-2.0
 
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from moe_infinity.kernel import (  # noqa: E402
 )
 from moe_infinity.kernel.minimax_m3_sparse_attention import (  # noqa: E402
     indexer_attention_forward,
+    make_minimax_m3_indexer_forward,
 )
 
 CUDA = torch.cuda.is_available()
@@ -29,8 +31,19 @@ SEQ_LEN = 17
 BLOCK_SIZE = 4
 
 
+def _has_block_mask_builder():
+    return callable(
+        getattr(minimax.MiniMaxM3VLIndexer, "build_block_mask", None)
+    )
+
+
 def _build_tiny_fixture():
     torch.manual_seed(0)
+    layer_type = (
+        "minimax_m3_sparse"
+        if _has_block_mask_builder()
+        else "indexed_attention"
+    )
     config = MiniMaxM3VLTextConfig(
         hidden_size=32,
         num_attention_heads=4,
@@ -42,7 +55,7 @@ def _build_tiny_fixture():
         index_block_size=BLOCK_SIZE,
         index_topk_blocks=2,
         index_local_blocks=1,
-        layer_types=["minimax_m3_sparse"],
+        layer_types=[layer_type],
         max_position_embeddings=64,
         rms_norm_eps=1e-6,
         attention_dropout=0.0,
@@ -60,6 +73,36 @@ def _build_tiny_fixture():
     position_ids = torch.arange(SEQ_LEN).unsqueeze(0)
     cos, sin = rotary(hidden_states, position_ids)
     return config, module, hidden_states, (cos, sin), position_ids
+
+
+def _fixture_attention_mask(config, hidden_states):
+    if _has_block_mask_builder():
+        return None
+    from transformers.masking_utils import create_compression_mask
+
+    return create_compression_mask(config, hidden_states, attention_mask=None)
+
+
+def _indexer_selection_is_per_head():
+    """Detect via a real tiny indexer call whether selection is per-head."""
+    config, module, hidden_states, position_embeddings, position_ids = (
+        _build_tiny_fixture()
+    )
+    attention_mask = _fixture_attention_mask(config, hidden_states)
+    with torch.no_grad():
+        if _has_block_mask_builder():
+            block_indices = module.indexer(
+                hidden_states, position_embeddings, None, position_ids
+            )
+        else:
+            block_indices, _ = module.indexer(
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                None,
+                position_ids=position_ids,
+            )
+    return block_indices.ndim == 4
 
 
 def _unmasked_block_scores(module, hidden_states, position_embeddings):
@@ -89,31 +132,72 @@ def _unmasked_block_scores(module, hidden_states, position_embeddings):
     return scores.amax(dim=-1)
 
 
+def _attention_cache(config):
+    from transformers.cache_utils import DynamicCache
+
+    return DynamicCache(config=config)
+
+
+def _cache_kwargs(cache):
+    if _has_block_mask_builder():
+        return {"past_key_values": cache}
+    return {"cache": cache}
+
+
+def _cache_tensors(cache):
+    layer = cache.layers[0]
+    tensors = {"keys": layer.keys, "values": layer.values}
+    if getattr(layer, "idx_keys", None) is not None:
+        tensors["idx_keys"] = layer.idx_keys
+    for attr in ("compressed_states", "compression_tails"):
+        for name, value in (getattr(layer, attr, None) or {}).items():
+            if value is not None:
+                tensors[f"{attr}_{name}"] = value
+    return tensors
+
+
 def test_tiny_kernel_matches_hf_eager():
     config, module, hidden_states, position_embeddings, position_ids = (
         _build_tiny_fixture()
     )
+    attention_mask = _fixture_attention_mask(config, hidden_states)
 
     with torch.no_grad():
         eager_out, _ = module(
-            hidden_states, position_embeddings, None, position_ids=position_ids
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            position_ids=position_ids,
         )
         kernel_out, _ = indexer_attention_forward(
             module,
             hidden_states,
             position_embeddings,
-            None,
+            attention_mask,
             position_ids=position_ids,
         )
-        block_indices = module.indexer(
-            hidden_states, position_embeddings, None, position_ids
-        )
+        if _has_block_mask_builder():
+            block_indices = module.indexer(
+                hidden_states, position_embeddings, None, position_ids
+            )
+            topk_indices = None
+        else:
+            block_indices, topk_indices = module.indexer(
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                None,
+                position_ids=position_ids,
+            )
 
     assert kernel_out.shape == eager_out.shape
     assert kernel_out.shape == (1, SEQ_LEN, config.hidden_size)
     assert torch.allclose(kernel_out, eager_out, rtol=1e-2, atol=1e-2)
 
     assert bool((block_indices == -1).any())
+    assert block_indices.ndim in (3, 4)
+    heads = () if block_indices.ndim == 3 else (module.indexer.num_heads,)
+    assert block_indices.shape == (1, *heads, SEQ_LEN, config.index_topk_blocks)
 
     q_block = position_ids[0] // BLOCK_SIZE
     valid = block_indices >= 0
@@ -133,6 +217,23 @@ def test_tiny_kernel_matches_hf_eager():
     )
     assert bool((unmasked_best > q_block_future).any())
 
+    if topk_indices is not None:
+        assert topk_indices.shape == (
+            1,
+            module.indexer.num_heads,
+            SEQ_LEN,
+            block_indices.shape[-1] * BLOCK_SIZE,
+        )
+        offsets = torch.arange(BLOCK_SIZE)
+        expanded = (
+            (block_indices[..., None] * BLOCK_SIZE + offsets)
+            .flatten(-2)
+            .clamp_min(-1)
+        )
+        assert bool((topk_indices <= position_ids[:, None, :, None]).all())
+        in_blocks = (topk_indices[..., None] == expanded[..., None, :]).any(-1)
+        assert bool(in_blocks[topk_indices >= 0].all())
+
 
 def test_kernel_flag_defaults_off_and_is_noop(monkeypatch):
     pytest.importorskip("moe_store.wrappers")
@@ -141,11 +242,15 @@ def test_kernel_flag_defaults_off_and_is_noop(monkeypatch):
     config, module, hidden_states, position_embeddings, position_ids = (
         _build_tiny_fixture()
     )
+    attention_mask = _fixture_attention_mask(config, hidden_states)
     assert not getattr(config, "enable_minimax_m3_indexer_kernel", False)
 
     with torch.no_grad():
         reference_out, _ = module(
-            hidden_states, position_embeddings, None, position_ids=position_ids
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            position_ids=position_ids,
         )
 
     def _raise_if_called(*args, **kwargs):
@@ -163,7 +268,7 @@ def test_kernel_flag_defaults_off_and_is_noop(monkeypatch):
             noop_out, _ = module(
                 hidden_states,
                 position_embeddings,
-                None,
+                attention_mask,
                 position_ids=position_ids,
             )
     finally:
@@ -178,6 +283,7 @@ def _build_sparse_fixture(
     seq_len: int = 300,
     num_heads: int = 16,
     num_kv_heads: int = 1,
+    index_n_heads: int = 2,
     head_dim: int = 128,
     block_size: int = 128,
     topk_blocks: int = 2,
@@ -186,18 +292,23 @@ def _build_sparse_fixture(
     device: str = "cpu",
 ):
     torch.manual_seed(0)
+    layer_type = (
+        "minimax_m3_sparse"
+        if _has_block_mask_builder()
+        else "indexed_attention"
+    )
     config = MiniMaxM3VLTextConfig(
         hidden_size=hidden_size,
         num_attention_heads=num_heads,
         num_key_value_heads=num_kv_heads,
         head_dim=head_dim,
         num_hidden_layers=1,
-        index_n_heads=2,
+        index_n_heads=index_n_heads,
         index_head_dim=16,
         index_block_size=block_size,
         index_topk_blocks=topk_blocks,
         index_local_blocks=local_blocks,
-        layer_types=["minimax_m3_sparse"],
+        layer_types=[layer_type],
         max_position_embeddings=max(64, seq_len * 2),
         rms_norm_eps=1e-6,
         attention_dropout=0.0,
@@ -361,14 +472,25 @@ def test_cuda_triton_selected_blocks_tails_and_gqa(monkeypatch):
     assert bool((block_indices == -1).any())
     scaling = module.scaling
 
-    additive_mask = module.indexer.build_block_mask(
-        block_indices, None, seq_len, dtype, device, position_ids
-    )
-    key_expanded = minimax.repeat_kv(key, module.num_key_value_groups)
-    value_expanded = minimax.repeat_kv(value, module.num_key_value_groups)
+    num_key_blocks = -(-seq_len // 128)
+    block_ids = torch.arange(num_key_blocks, device=device)
+    block_membership = (
+        (block_indices[..., None] == block_ids)
+        & (block_indices[..., None] >= 0)
+    ).any(dim=-2)
+    key_positions = torch.arange(seq_len, device=device)
+    selected = block_membership[..., key_positions // 128]
+    causal = key_positions[None, :] <= position_ids[:, :, None]
+    keep = selected & causal
+    min_dtype = torch.finfo(dtype).min
+    additive_mask = torch.zeros(
+        keep.shape, dtype=dtype, device=device
+    ).masked_fill(~keep, min_dtype)
+    key_expanded = key.repeat_interleave(num_q_heads // num_kv_heads, dim=1)
+    value_expanded = value.repeat_interleave(num_q_heads // num_kv_heads, dim=1)
     weights = torch.softmax(
         torch.matmul(query, key_expanded.transpose(2, 3)) * scaling
-        + additive_mask,
+        + additive_mask.unsqueeze(1),
         dim=-1,
         dtype=torch.float32,
     ).to(dtype)
@@ -400,38 +522,67 @@ def test_cuda_triton_selected_blocks_tails_and_gqa(monkeypatch):
 @needs_cuda
 def test_cuda_triton_indexer_parity_forces_fast_path(monkeypatch):
     pytest.importorskip("triton")
-    _, module, hidden_states, position_embeddings, position_ids = (
-        _build_sparse_fixture(
-            seq_len=300,
-            num_heads=16,
-            num_kv_heads=1,
-            head_dim=128,
-            block_size=128,
-            topk_blocks=2,
-            local_blocks=1,
-            device="cuda",
-        )
+    per_head_selection = _indexer_selection_is_per_head()
+    if per_head_selection:
+        num_heads, num_kv_heads = 32, 2
+    else:
+        num_heads, num_kv_heads = 16, 1
+    (
+        config,
+        module,
+        hidden_states,
+        position_embeddings,
+        position_ids,
+    ) = _build_sparse_fixture(
+        seq_len=300,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        index_n_heads=2,
+        head_dim=128,
+        block_size=128,
+        topk_blocks=2,
+        local_blocks=1,
+        device="cuda",
     )
+    assert module.indexer.num_heads == 2
+    attention_mask = _fixture_attention_mask(config, hidden_states)
     with torch.no_grad():
         eager_out, eager_weights = module(
             hidden_states,
             position_embeddings,
-            None,
+            attention_mask,
             position_ids=position_ids,
         )
+    assert eager_weights is not None
 
     with torch.no_grad():
         dense_out, dense_weights = indexer_attention_forward(
             module,
             hidden_states,
             position_embeddings,
-            None,
+            attention_mask,
             position_ids=position_ids,
             output_attentions=True,
         )
     assert dense_weights is not None
     assert torch.allclose(dense_weights, eager_weights, rtol=2e-2, atol=2e-2)
     assert torch.allclose(dense_out, eager_out, rtol=2e-2, atol=2e-2)
+
+    with torch.no_grad():
+        if _has_block_mask_builder():
+            block_indices = module.indexer(
+                hidden_states, position_embeddings, None, position_ids
+            )
+        else:
+            block_indices, _ = module.indexer(
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                None,
+                position_ids=position_ids,
+            )
+    per_head = block_indices.ndim == 4
+    assert per_head == per_head_selection
 
     calls = []
     original_run_triton = sparse_provider._run_triton
@@ -440,24 +591,50 @@ def test_cuda_triton_indexer_parity_forces_fast_path(monkeypatch):
         calls.append(1)
         return original_run_triton(*args, **kwargs)
 
-    def _raise_dense(*args, **kwargs):
-        raise AssertionError("dense fallback used; fast path was not forced")
+    def _raise_triton(*args, **kwargs):
+        raise AssertionError("fast path used for unsupported indexer contract")
 
-    monkeypatch.setattr(sparse_provider, "_run_triton", _counting_run_triton)
-    monkeypatch.setattr(
-        sparse_provider, "_dense_minimax_m3_sparse_attention", _raise_dense
-    )
-    with torch.no_grad():
-        kernel_out, _ = indexer_attention_forward(
-            module,
-            hidden_states,
-            position_embeddings,
-            None,
-            position_ids=position_ids,
+    if not _has_block_mask_builder() or per_head:
+        monkeypatch.setattr(sparse_provider, "_run_triton", _raise_triton)
+        with torch.no_grad():
+            fallback_out, fallback_weights = indexer_attention_forward(
+                module,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                position_ids=position_ids,
+            )
+        assert fallback_weights is not None
+        assert torch.allclose(
+            fallback_weights, eager_weights, rtol=2e-2, atol=2e-2
         )
-    assert calls == [1]
-    assert kernel_out.shape == eager_out.shape
-    assert torch.allclose(kernel_out, eager_out, rtol=2e-2, atol=2e-2)
+        assert torch.allclose(fallback_out, eager_out, rtol=2e-2, atol=2e-2)
+        assert calls == []
+    else:
+
+        def _raise_dense(*args, **kwargs):
+            raise AssertionError(
+                "dense fallback used; fast path was not forced"
+            )
+
+        monkeypatch.setattr(
+            sparse_provider, "_run_triton", _counting_run_triton
+        )
+        monkeypatch.setattr(
+            sparse_provider, "_dense_minimax_m3_sparse_attention", _raise_dense
+        )
+        with torch.no_grad():
+            kernel_out, kernel_weights = indexer_attention_forward(
+                module,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                position_ids=position_ids,
+            )
+        assert calls == [1]
+        assert kernel_weights is None
+        assert kernel_out.shape == eager_out.shape
+        assert torch.allclose(kernel_out, eager_out, rtol=2e-2, atol=2e-2)
 
 
 def test_requested_flag_falls_back_using_module_weights(monkeypatch):
@@ -467,6 +644,7 @@ def test_requested_flag_falls_back_using_module_weights(monkeypatch):
     config, module, hidden_states, position_embeddings, position_ids = (
         _build_tiny_fixture()
     )
+    attention_mask = _fixture_attention_mask(config, hidden_states)
     weights_before = {
         name: param.detach().clone()
         for name, param in module.named_parameters()
@@ -475,7 +653,7 @@ def test_requested_flag_falls_back_using_module_weights(monkeypatch):
         eager_out, _ = module(
             hidden_states,
             position_embeddings,
-            None,
+            attention_mask,
             position_ids=position_ids,
         )
     config.enable_minimax_m3_indexer_kernel = True
@@ -490,7 +668,7 @@ def test_requested_flag_falls_back_using_module_weights(monkeypatch):
             fallback_out, _ = module(
                 hidden_states,
                 position_embeddings,
-                None,
+                attention_mask,
                 position_ids=position_ids,
             )
     finally:
@@ -506,3 +684,55 @@ def test_archer_config_indexer_kernel_defaults_off():
     from moe_infinity.utils.config import ArcherConfig
 
     assert ArcherConfig().enable_minimax_m3_indexer_kernel is False
+
+
+def test_wrapper_preserves_weights_cache_and_double_wrap():
+    config, module, hidden_states, position_embeddings, position_ids = (
+        _build_tiny_fixture()
+    )
+    attention_mask = _fixture_attention_mask(config, hidden_states)
+    original_forward = minimax.MiniMaxM3VLAttention.forward
+    weights_before = {
+        name: param.detach().clone()
+        for name, param in module.named_parameters()
+    }
+
+    cache_reference = _attention_cache(config)
+    with torch.no_grad():
+        reference_out, _ = original_forward(
+            module,
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            position_ids=position_ids,
+            **_cache_kwargs(cache_reference),
+        )
+
+    config.enable_minimax_m3_indexer_kernel = True
+    module.forward = types.MethodType(
+        make_minimax_m3_indexer_forward(
+            make_minimax_m3_indexer_forward(original_forward)
+        ),
+        module,
+    )
+
+    cache_wrapped = _attention_cache(config)
+    with torch.no_grad():
+        wrapped_out, _ = module(
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            position_ids=position_ids,
+            **_cache_kwargs(cache_wrapped),
+        )
+
+    assert torch.allclose(wrapped_out, reference_out, rtol=1e-2, atol=1e-2)
+    if not _has_block_mask_builder():
+        assert torch.equal(wrapped_out, reference_out)
+    reference_cache = _cache_tensors(cache_reference)
+    wrapped_cache = _cache_tensors(cache_wrapped)
+    assert reference_cache.keys() == wrapped_cache.keys()
+    for name, tensor in reference_cache.items():
+        assert torch.equal(tensor, wrapped_cache[name]), name
+    for name, param in module.named_parameters():
+        assert torch.equal(param, weights_before[name]), name
