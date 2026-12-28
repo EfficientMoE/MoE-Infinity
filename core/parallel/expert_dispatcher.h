@@ -72,6 +72,13 @@ class ExpertDispatcher : public base::noncopyable {
     // Stamp the creating generation so late workers cannot underflow a failed
     // generation's pending count.
     std::uint64_t generation = 0;
+    // Input metadata stamped in Enqueue before the item enters the fetch queue
+    // (RouteFunc holds the input lifetime lock through Enqueue). Fetch workers
+    // use only these fields and never read hidden_states_, so an item picked up
+    // after a failed dispatch was retried still describes its own generation.
+    std::int64_t batch_size = 0;
+    torch::ScalarType out_dtype = torch::kFloat32;
+    torch::Device input_device = torch::Device(torch::kCPU);
     bool cache_slot_reserved = false;
     bool cache_key_inserted = false;
   } CallArgs;

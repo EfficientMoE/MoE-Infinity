@@ -20,9 +20,11 @@ import torch
 from moe_infinity.utils.hw_profile import RTX_PRO_6000, supports
 from tests.python.ops.conftest import requires_cuda
 from tests.python.ops.test_grouped_moe_decode_pro6000 import (  # noqa: F401
+    _assert_bf16_close,
     _dispatch,
     _home_device,
     _make_dispatcher,
+    _per_expert_reference,
     _routing,
     native_moe,
 )
@@ -597,3 +599,53 @@ def test_failed_dispatch_retry_does_not_replace_slots_under_a_writer(
         assert after["grouped_experts"] >= (
             before["grouped_experts"] + len(retried)
         )
+
+
+@requires_cuda
+def test_cold_fetch_fault_then_retry_different_batch_and_disjoint_experts(
+    native_moe,
+):
+    """Fetch items queued by a failed cold dispatch use their own generation's
+    metadata, not the retry's hidden_states_ (batch size / dtype / device)."""
+    torch.cuda.set_device(0)
+    gen = torch.Generator().manual_seed(36)
+    dispatcher, experts = native_moe(NUM_EXPERTS, HIDDEN, INTER, gen)
+    dispatcher.set_grouped_decode(False, TOP_K)
+    allowed = [e for e in range(NUM_EXPERTS) if _home_device(e) == 0]
+    assert len(allowed) >= 8
+    failed_experts = allowed[:4]
+    retry_experts = allowed[4:8]
+
+    def routing(tokens, active):
+        mask = torch.zeros(tokens, NUM_EXPERTS, dtype=torch.bool)
+        mask[:, active] = True
+        mask = mask.cuda()
+        return mask, (mask.float() * 0.25).to(torch.bfloat16)
+
+    # Everything is cold: the first fetch item fails before any expert reaches
+    # exec, leaving the rest of this generation's fetch items queued.
+    x_fail = torch.randn(1, HIDDEN, generator=gen).bfloat16().cuda()
+    fail_mask, fail_weights = routing(1, failed_experts)
+    dispatcher._set_dispatch_fault_for_test("fetch")
+    dispatcher.set_inputs(x_fail, fail_mask, fail_weights)
+    dispatcher.dispatch_experts(0)
+    with pytest.raises(RuntimeError, match="injected fetch failure"):
+        dispatcher.wait_expert()
+
+    # Retry immediately, without synchronizing or sleeping, with a different
+    # batch size and disjoint cold experts while stale fetches are still queued.
+    x_retry = torch.randn(7, HIDDEN, generator=gen).bfloat16().cuda()
+    retry_mask, retry_weights = routing(7, retry_experts)
+    dispatcher.set_inputs(x_retry, retry_mask, retry_weights)
+    dispatcher.dispatch_experts(0)
+    out = dispatcher.wait_expert().clone()
+    torch.cuda.synchronize()
+    time.sleep(0.2)
+
+    reference = _per_expert_reference(
+        x_retry, retry_mask, retry_weights, experts
+    )
+    _assert_bf16_close(out, reference)
+    stats = dispatcher.get_routing_stats()
+    assert stats["pending"] == 0 and stats["route_pending"] == 0
+    assert stats["stale_exec_items_dropped"] >= 1

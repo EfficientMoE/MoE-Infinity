@@ -708,6 +708,12 @@ void ExpertDispatcher::Enqueue(CallArgs& args) {
   // std::unique_lock<std::mutex> lock(mutexes_[MUTEX_TYPE::INPUT_MUTEX]);
   int layer_idx = args.layer_idx;
   int expert_idx = args.expert_idx;
+  // Snapshot the input metadata once, before any queue push. RouteFunc holds
+  // input_lifetime_mutex_ shared through Enqueue, so hidden_states_ belongs to
+  // this item's generation; fetch workers later consume only these fields.
+  args.batch_size = hidden_states_.size(0);
+  args.out_dtype = c10::typeMetaToScalarType(hidden_states_.dtype());
+  args.input_device = args.remote ? CPU_DEVICE : hidden_states_.device();
   auto expert_node = experts_[expert_idx][layer_idx];
   if (manager_enabled_ && !ApplyPrecisionTarget(expert_node, args.gpu_id)) {
     DLOG_WARN("adaptive precision target failed; using current generation");
@@ -752,14 +758,14 @@ void ExpertDispatcher::Enqueue(CallArgs& args) {
     DLOG_DEBUG("cache_hit_immediate: expert_idx ", args.expert_idx,
                " layer_idx ", args.layer_idx, " gpu_id ", args.gpu_id);
 
-    auto original_device = (args.remote) ? CPU_DEVICE : hidden_states_.device();
+    auto original_device = args.input_device;
 
     ExecArgs exec_args;
     // exec_args.hidden_states = std::move(input);
     exec_args.expert_node = expert_node;
     expert_node->SetTensorsFromBlob(expert_node->node->device);
     exec_args.out_gpu_id = original_device.index();
-    exec_args.out_dtype = c10::typeMetaToScalarType(hidden_states_.dtype());
+    exec_args.out_dtype = args.out_dtype;
     exec_args.evict = false;
     exec_args.hit = true;
     exec_args.invocation_id = args.invocation_id;
@@ -1230,18 +1236,14 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
         throw std::runtime_error("injected fetch failure");
       }
 
-      // Fetch needs only input metadata. Snapshot the tensor handle under
-      // the same lock as SetInputs, without holding it across prefetch waits.
-      torch::Tensor inputs;
-      {
-        std::shared_lock<std::shared_mutex> lock(input_lifetime_mutex_);
-        inputs = hidden_states_;
-      }
+      // Fetch uses only the metadata stamped in Enqueue (before the input
+      // queue push), never hidden_states_: a late item of a failed generation
+      // must not describe the retry's inputs.
       auto device = CUDA_DEVICE(gpu_id);
-      auto original_device = (args.remote) ? CPU_DEVICE : inputs.device();
+      auto original_device = args.input_device;
       int64_t layer_idx = args.layer_idx;
       int64_t expert_idx = args.expert_idx;
-      int64_t batch_size = inputs.size(0);
+      int64_t batch_size = args.batch_size;
 
       auto expert_node = experts_[expert_idx][layer_idx];
       failure.expert_node = expert_node;
@@ -1266,7 +1268,7 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
           ExecArgs exec_args;
           exec_args.expert_node = expert_node;
           exec_args.out_gpu_id = original_device.index();
-          exec_args.out_dtype = c10::typeMetaToScalarType(inputs.dtype());
+          exec_args.out_dtype = args.out_dtype;
           exec_args.evict = false;
           exec_args.hit = true;
           exec_args.generation = args.generation;
@@ -1471,7 +1473,7 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
         // exec_args.hidden_states = std::move(input);
         exec_args.expert_node = expert_node;
         exec_args.out_gpu_id = original_device.index();
-        exec_args.out_dtype = c10::typeMetaToScalarType(inputs.dtype());
+        exec_args.out_dtype = args.out_dtype;
         exec_args.evict = gpu_overload_[gpu_id].load(std::memory_order_acquire);
         if (managed) {
           if (residency_ticket.valid &&
@@ -2337,6 +2339,17 @@ void ExpertDispatcher::GroupedExec(ExecArgs& args, int gpu_id,
     grouped_experts_.fetch_add(n, std::memory_order_relaxed);
     for (std::int64_t j = 0; j < n; ++j) CompleteOne(generation);
   } catch (...) {
+    // The grouped kernel may already have been launched on `stream` before the
+    // failure (completion-event or retirement-callback launch). Drain the
+    // stream before releasing any lease or restoring IDLE, so the GPU work no
+    // longer references weights a lease release could let another admission
+    // evict and a retry cannot reuse nodes while the kernel is still reading.
+    cudaError_t sync_status = cudaStreamSynchronize(stream);
+    if (sync_status != cudaSuccess) {
+      DLOG_ERROR(
+          "ExpertDispatcher::GroupedExec: cudaStreamSynchronize failed: ",
+          cudaGetErrorString(sync_status));
+    }
     for (ExecArgs& m : members) {
       if (m.transfer_event != nullptr) {
         kCudaEventPool->Release(m.transfer_event);
@@ -2862,6 +2875,9 @@ void CUDART_CB ExpertDispatcher::RouteReadyCallback(void* opaque) {
 void ExpertDispatcher::RouteFunc() noexcept {
   RouteArgs args;
   while (route_queue_.Pop(args)) {
+    // Held through the Enqueue handoff so every item's metadata snapshot sees
+    // this generation's hidden_states_; SetInputs takes the unique lock before
+    // replacing it.
     std::shared_lock<std::shared_mutex> input_lock(input_lifetime_mutex_);
     if (args.generation != 0 && IsStaleGeneration(args.generation)) {
       args.active_flags_host = torch::Tensor();
