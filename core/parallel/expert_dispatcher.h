@@ -218,14 +218,6 @@ class ExpertDispatcher : public base::noncopyable {
     }
     FlushExpertDropTrace();
     main_thread_stop_flag_.store(true, std::memory_order_release);
-    for (auto& expert_list : experts_) {
-      for (auto& expert_node : expert_list) {
-        if (expert_node && expert_node->node) {
-          expert_node->node->exec_state.store(NodeExecState::IDLE,
-                                              std::memory_order_release);
-        }
-      }
-    }
     for (int i = 0; i < static_cast<int>(input_queue_.size()); ++i) {
       input_queue_[i].Close();
     }
@@ -249,9 +241,24 @@ class ExpertDispatcher : public base::noncopyable {
     // Destructor-only synchronization: drain every device so no in-flight
     // kernel, stream callback, or completion event still references the
     // modules, streams, or events destroyed below.
+    bool drained = true;
     for (int device = 0; device < kNumDevices(); ++device) {
-      cudaSetDevice(device);
-      cudaDeviceSynchronize();
+      if (cudaSetDevice(device) != cudaSuccess ||
+          cudaDeviceSynchronize() != cudaSuccess) {
+        drained = false;
+      }
+    }
+    // Eviction may claim IDLE nodes immediately. Keep quarantined nodes
+    // claimed unless every worker has stopped and every device has drained.
+    if (drained) {
+      for (auto& expert_list : experts_) {
+        for (auto& expert_node : expert_list) {
+          if (expert_node && expert_node->node) {
+            expert_node->node->exec_state.store(NodeExecState::IDLE,
+                                                std::memory_order_release);
+          }
+        }
+      }
     }
     for (auto& record : completion_events_) {
       if (record.event != nullptr) {
