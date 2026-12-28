@@ -78,6 +78,7 @@ class EvalMetrics:
     nll: float
     perplexity: float
     evaluated_next_tokens: int
+    matched_next_tokens: int
 
 
 @dataclass(frozen=True)
@@ -305,6 +306,8 @@ def compute_eval_metrics(
     if total <= 0:
         raise ValueError("no next-token predictions to compare")
     matched = int(matches.sum().item())
+    if matched < 0 or matched > total:
+        raise ValueError("matched token count out of range")
     agreement = matched / total
     try:
         perplexity = float(math.exp(nll))
@@ -317,6 +320,7 @@ def compute_eval_metrics(
         nll=nll,
         perplexity=perplexity,
         evaluated_next_tokens=int(targets.numel()),
+        matched_next_tokens=matched,
     )
 
 

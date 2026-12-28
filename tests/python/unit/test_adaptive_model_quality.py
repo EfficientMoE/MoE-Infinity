@@ -67,26 +67,71 @@ def test_token_weighted_aggregation_across_passages():
             nll=1.0,
             perplexity=math.exp(1.0),
             evaluated_next_tokens=3,
+            matched_next_tokens=3,
         ),
         EvalMetrics(
             next_token_agreement_vs_bf16=0.25,
             nll=5.0,
             perplexity=math.exp(5.0),
-            evaluated_next_tokens=1,
+            evaluated_next_tokens=4,
+            matched_next_tokens=1,
         ),
     ]
 
     aggregated = aggregate_eval_metrics(passages)
 
-    assert aggregated.evaluated_next_tokens == 4
-    expected_nll = (3 * 1.0 + 1 * 5.0) / 4
+    assert aggregated.evaluated_next_tokens == 7
+    expected_nll = (3 * 1.0 + 4 * 5.0) / 7
     assert aggregated.nll == pytest.approx(expected_nll)
     assert aggregated.perplexity == pytest.approx(math.exp(expected_nll))
-    assert aggregated.next_token_agreement_vs_bf16 == pytest.approx(
-        (3 * 1.0 + 1 * 0.25) / 4
-    )
+    assert aggregated.next_token_agreement_vs_bf16 == (3 + 1) / 7
     with pytest.raises(ValueError):
         aggregate_eval_metrics([])
+
+
+def test_aggregated_agreement_sums_integer_counts_before_dividing():
+    passages = [
+        EvalMetrics(
+            next_token_agreement_vs_bf16=15 / 22,
+            nll=2.0,
+            perplexity=math.exp(2.0),
+            evaluated_next_tokens=22,
+            matched_next_tokens=15,
+        ),
+        EvalMetrics(
+            next_token_agreement_vs_bf16=0.0,
+            nll=2.0,
+            perplexity=math.exp(2.0),
+            evaluated_next_tokens=16,
+            matched_next_tokens=0,
+        ),
+    ]
+
+    aggregated = aggregate_eval_metrics(passages)
+
+    assert aggregated.evaluated_next_tokens == 38
+    assert aggregated.next_token_agreement_vs_bf16 == 15 / 38
+
+
+def test_aggregation_rejects_impossible_match_counts():
+    def _metric(matched: int, evaluated: int) -> EvalMetrics:
+        return EvalMetrics(
+            next_token_agreement_vs_bf16=0.5,
+            nll=1.0,
+            perplexity=math.exp(1.0),
+            evaluated_next_tokens=evaluated,
+            matched_next_tokens=matched,
+        )
+
+    for bad in (
+        _metric(-1, 4),
+        _metric(5, 4),
+        _metric(0, 0),
+        _metric(1.5, 4),
+        _metric(True, 4),
+    ):
+        with pytest.raises(ValueError):
+            aggregate_eval_metrics([bad])
 
 
 class _ChainedGreedyToyModel:
@@ -195,12 +240,15 @@ def test_self_agreement_is_exactly_one_and_matches_are_integer_counts():
 
     assert metrics.next_token_agreement_vs_bf16 == 1.0
     assert metrics.evaluated_next_tokens == 10
+    assert metrics.matched_next_tokens == 10
     assert math.isfinite(metrics.nll)
     assert math.isfinite(metrics.perplexity)
 
     altered = predictions.clone()
     altered[0, 0] = (altered[0, 0] + 1) % logits.shape[-1]
     partial = compute_eval_metrics(logits, input_ids, altered)
+    assert partial.evaluated_next_tokens == 10
+    assert partial.matched_next_tokens == 9
     assert partial.next_token_agreement_vs_bf16 == 9 / 10
 
 
@@ -226,6 +274,7 @@ def test_nonfinite_nll_and_result_json_are_rejected():
                     nll=float("nan"),
                     perplexity=float("nan"),
                     evaluated_next_tokens=2,
+                    matched_next_tokens=2,
                 )
             ]
         )

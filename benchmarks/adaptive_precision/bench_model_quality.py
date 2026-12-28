@@ -141,14 +141,30 @@ class ModelWeightSwapper:
             swapper.restore()
 
 
+def _validated_token_counts(metric: EvalMetrics) -> Tuple[int, int]:
+    evaluated = metric.evaluated_next_tokens
+    matched = metric.matched_next_tokens
+    if isinstance(evaluated, bool) or not isinstance(evaluated, int):
+        raise ValueError("evaluated token count must be an integer")
+    if isinstance(matched, bool) or not isinstance(matched, int):
+        raise ValueError("matched token count must be an integer")
+    if evaluated <= 0:
+        raise ValueError("passages must evaluate at least one token")
+    if matched < 0 or matched > evaluated:
+        raise ValueError("matched token count must lie within evaluated tokens")
+    return matched, evaluated
+
+
 def aggregate_eval_metrics(
     passages: Sequence[EvalMetrics],
 ) -> AggregatedMetrics:
     if not passages:
         raise ValueError("no passage metrics to aggregate")
-    total_tokens = sum(int(metric.evaluated_next_tokens) for metric in passages)
+    counts = [_validated_token_counts(metric) for metric in passages]
+    total_tokens = sum(evaluated for _, evaluated in counts)
     if total_tokens <= 0:
         raise ValueError("passages must evaluate at least one token")
+    total_matched = sum(matched for matched, _ in counts)
     for metric in passages:
         if not math.isfinite(float(metric.nll)):
             raise ValueError("passage NLL must be finite")
@@ -156,19 +172,14 @@ def aggregate_eval_metrics(
             raise ValueError("passage agreement must be finite")
     weighted_nll = (
         sum(
-            float(metric.nll) * int(metric.evaluated_next_tokens)
-            for metric in passages
+            float(metric.nll) * evaluated
+            for metric, (_, evaluated) in zip(passages, counts)
         )
         / total_tokens
     )
-    weighted_agreement = (
-        sum(
-            float(metric.next_token_agreement_vs_bf16)
-            * int(metric.evaluated_next_tokens)
-            for metric in passages
-        )
-        / total_tokens
-    )
+    # Sum integer match counts before dividing once so aggregated agreement
+    # carries no per-passage rounding error.
+    weighted_agreement = total_matched / total_tokens
     if not math.isfinite(weighted_nll):
         raise ValueError("aggregated NLL must be finite")
     if not math.isfinite(weighted_agreement):
