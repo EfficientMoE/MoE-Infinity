@@ -22,8 +22,11 @@
 // Launch 1 (gate/up): an m16 tile holds 8 gate rows (A rows 0-7) and the same
 // 8 up rows (A rows 8-15), so each lane owns gate and up of one intermediate
 // row and computes silu(bf16(gate)) * up in registers. Warps of a CTA split K
-// and reduce through shared memory. The activations land in a [T * kcap, I]
-// workspace at row t * kcap + rank(t, e).
+// and reduce through shared memory. The activations land in an [n * T, I]
+// workspace at row j * T + i (expert table index j, position i in that
+// expert's compact token list): independent of the token's rank among its
+// routed experts and of the top-k hint, so a mask wider than the hint cannot
+// index past the workspace.
 // Launch 2 (down): out[t] += float(bf16(x_e(t) @ down^T)) * w[t, e] with fp32
 // atomics, i.e. the routing-weight multiply and the scatter-add are fused into
 // the epilogue.
@@ -73,12 +76,25 @@ struct Params {
   int H;
   int I;
   int kcap;
-  bf16* act;      // [T * kcap, I]
-  int* tok_list;  // [n, T]: token | rank << 16
+  bf16* act;      // [n * T, I]: row j * T + i
+  int* tok_list;  // [n, T]: token t
   int* tok_cnt;   // [n]
   float* out;
   int64_t ldo;
   int zero_out;
+  // Deterministic accumulation (slot mode). nullptr: the down launch adds into
+  // `out` atomically, as before. Otherwise it stores o * w into
+  // slots[t, rank, :] ([T, slot_rows, H] fp32) where rank is the expert's rank
+  // among ALL of token t's active experts (slot_rank [T, slot_rank_ld], int32,
+  // already clamped to slot_count by accum_slots_prepare), so per-expert items
+  // of the same layer share the buffer. A rank == slot_count has no slot: its
+  // value is added atomically to the dump row slots[t, slot_count, :] (or to
+  // `out` when the buffer has no dump row).
+  float* slots;
+  const int* slot_rank;
+  int64_t slot_rank_ld;
+  int slot_count;
+  int slot_rows;
 };
 
 __device__ __forceinline__ uint4 ld_stream(const bf16* p) {
@@ -212,8 +228,9 @@ __device__ __forceinline__ float pick(const float (&acc)[MT][NT][4], int mt,
   return v;
 }
 
-// Ordered list of the tokens routed to expert e, with each token's rank among
-// its routed experts (activation workspace row = t * kcap + rank).
+// Ordered list of the tokens routed to expert e (ascending token id). The
+// activation workspace row of position i is j * T + i, where j is the expert's
+// index in the launch's expert table.
 template <int NTHREADS>
 __device__ void build_token_list(const Params& p, int e, int* s_tok, int* s_cnt,
                                  int* s_wcnt) {
@@ -240,17 +257,6 @@ __device__ void build_token_list(const Params& p, int e, int* s_tok, int* s_cnt,
     __syncthreads();
     if (tid == 0) *s_cnt += total;
     __syncthreads();
-  }
-  const int cnt = *s_cnt;
-  // rank(t, e) = number of experts e' < e routed for token t; one warp/token.
-  for (int i = warp; i < cnt; i += NW) {
-    const int t = s_tok[i];
-    int r = 0;
-    for (int c = lane; c < e; c += 32)
-      r += p.mask[t * p.mask_ld + c * p.mask_cs] != 0;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) r += __shfl_xor_sync(0xffffffffu, r, o);
-    if (lane == 0) s_tok[i] = t | (r << 16);
   }
   __syncthreads();
 }
@@ -312,7 +318,7 @@ __global__ void __launch_bounds__(WR* WK * 32)
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
       const int i = chunk + nt * 8 + g;
-      xb[nt] = i < cnt ? p.x + int64_t(s_tok[i] & 0xffff) * p.ldx : nullptr;
+      xb[nt] = i < cnt ? p.x + int64_t(s_tok[i]) * p.ldx : nullptr;
     }
     float acc[MT][NT][4];
 #pragma unroll
@@ -356,8 +362,7 @@ __global__ void __launch_bounds__(WR* WK * 32)
         // Same rounding points as GEMM0 (bf16 gate_buf) + SiLUAndMulEpilogue.
         const float x = __bfloat162float(__float2bfloat16(gate_acc));
         const float silu_x = x * (1.0f / (1.0f + expf(-x)));
-        const int tok = s_tok[i];
-        const int64_t slot = int64_t(tok & 0xffff) * p.kcap + (tok >> 16);
+        const int64_t slot = int64_t(j) * p.T + i;
         p.act[slot * p.I + r] = __float2bfloat16(silu_x * up_acc);
       }
     }
@@ -390,7 +395,7 @@ __global__ void __launch_bounds__(WR* WK * 32)
   for (int i = tid; i < cnt; i += NTHREADS) {
     const int tok = p.tok_list[j * p.T + i];
     s_tok[i] = tok;
-    s_w[i] = router_weight(p, tok & 0xffff, e);
+    s_w[i] = router_weight(p, tok, e);
   }
   __syncthreads();
 
@@ -411,8 +416,7 @@ __global__ void __launch_bounds__(WR* WK * 32)
     for (int nt = 0; nt < NT; ++nt) {
       const int i = chunk + nt * 8 + g;
       if (i < cnt) {
-        const int tok = s_tok[i];
-        const int64_t slot = int64_t(tok & 0xffff) * p.kcap + (tok >> 16);
+        const int64_t slot = int64_t(j) * p.T + i;
         xb[nt] = p.act + slot * p.I;
       } else {
         xb[nt] = nullptr;
@@ -456,7 +460,21 @@ __global__ void __launch_bounds__(WR* WK * 32)
       if (h < p.H && i < cnt) {
         // Same as GEMM2 (bf16 output) + OutputFunc (fp32 weighted index_add).
         const float o = __bfloat162float(__float2bfloat16(v));
-        atomicAdd(p.out + int64_t(s_tok[i] & 0xffff) * p.ldo + h, o * s_w[i]);
+        const int tk = s_tok[i];
+        if (p.slots != nullptr) {
+          const int rk = p.slot_rank[int64_t(tk) * p.slot_rank_ld + e];
+          if (rk < p.slot_count) {
+            p.slots[(int64_t(tk) * p.slot_rows + rk) * p.H + h] = o * s_w[i];
+          } else if (p.slot_rows > p.slot_count) {
+            atomicAdd(
+                p.slots + (int64_t(tk) * p.slot_rows + p.slot_count) * p.H + h,
+                o * s_w[i]);
+          } else {
+            atomicAdd(p.out + int64_t(tk) * p.ldo + h, o * s_w[i]);
+          }
+        } else {
+          atomicAdd(p.out + int64_t(tk) * p.ldo + h, o * s_w[i]);
+        }
       }
     }
     if constexpr (WK > 1) __syncthreads();
@@ -547,12 +565,12 @@ bool grouped_moe_decode_pro6000_supported(int64_t tokens, int64_t hidden,
          hidden % 32 == 0 && inter % 32 == 0 && hidden > 0 && inter > 0;
 }
 
-void grouped_moe_decode_pro6000(const torch::Tensor& hidden,
-                                const torch::Tensor& router_mask,
-                                const torch::Tensor& router_weight,
-                                const torch::Tensor& expert_table,
-                                int64_t inter, int64_t kcap, torch::Tensor& out,
-                                bool zero_out, cudaStream_t stream) {
+void grouped_moe_decode_pro6000(
+    const torch::Tensor& hidden, const torch::Tensor& router_mask,
+    const torch::Tensor& router_weight, const torch::Tensor& expert_table,
+    int64_t inter, int64_t kcap, torch::Tensor& out, bool zero_out,
+    cudaStream_t stream, const torch::Tensor& slots,
+    const torch::Tensor& slot_rank, int64_t slot_count) {
   TORCH_CHECK(
       hidden.is_cuda() && hidden.dim() == 2 &&
           hidden.scalar_type() == at::kBFloat16 && hidden.stride(1) == 1,
@@ -605,6 +623,29 @@ void grouped_moe_decode_pro6000(const torch::Tensor& hidden,
               "grouped_moe_decode_pro6000: out must be float32 [T, H]");
   TORCH_CHECK(kcap > 0 && kcap * T < (1 << 30),
               "grouped_moe_decode_pro6000: kcap");
+  const bool slot_mode = slots.defined();
+  if (slot_mode) {
+    TORCH_CHECK(!zero_out,
+                "grouped_moe_decode_pro6000: zero_out is not used in slot mode "
+                "(the slots are zero-filled by the caller)");
+    TORCH_CHECK(slots.is_cuda() && slots.device() == hidden.device() &&
+                    slots.scalar_type() == at::kFloat && slots.dim() == 3 &&
+                    slots.is_contiguous() && slots.size(0) == T &&
+                    slots.size(2) == H,
+                "grouped_moe_decode_pro6000: slots must be contiguous float32 "
+                "[T, rows, H] on the hidden device");
+    TORCH_CHECK(slot_rank.defined() && slot_rank.is_cuda() &&
+                    slot_rank.device() == hidden.device() &&
+                    slot_rank.scalar_type() == at::kInt &&
+                    slot_rank.dim() == 2 && slot_rank.is_contiguous() &&
+                    slot_rank.size(0) == T &&
+                    slot_rank.size(1) == router_mask.size(1),
+                "grouped_moe_decode_pro6000: slot_rank must be contiguous "
+                "int32 [T, E] on the hidden device");
+    TORCH_CHECK(slot_count >= 1 && slot_count <= slots.size(1),
+                "grouped_moe_decode_pro6000: slot_count must be in "
+                "[1, slots.size(1)]");
+  }
   const int64_t n = expert_table.size(0);
   if (n == 0) {
     if (zero_out) out.zero_();
@@ -612,8 +653,8 @@ void grouped_moe_decode_pro6000(const torch::Tensor& hidden,
   }
 
   c10::cuda::CUDAGuard guard(hidden.device());
-  // One workspace: act [T * kcap, I] bf16 | tok_list [n, T] | tok_cnt [n].
-  const int64_t act_bytes = (T * kcap * inter * 2 + 255) / 256 * 256;
+  // One workspace: act [n * T, I] bf16 | tok_list [n, T] | tok_cnt [n].
+  const int64_t act_bytes = (n * T * inter * 2 + 255) / 256 * 256;
   const int64_t list_bytes = (n * T * 4 + 255) / 256 * 256;
   auto ws = torch::empty({act_bytes + list_bytes + n * 4},
                          hidden.options().dtype(at::kByte));
@@ -641,6 +682,13 @@ void grouped_moe_decode_pro6000(const torch::Tensor& hidden,
   p.out = out.data_ptr<float>();
   p.ldo = out.stride(0);
   p.zero_out = zero_out ? 1 : 0;
+  if (slot_mode) {
+    p.slots = slots.data_ptr<float>();
+    p.slot_rank = slot_rank.data_ptr<int>();
+    p.slot_rank_ld = slot_rank.stride(0);
+    p.slot_count = static_cast<int>(slot_count);
+    p.slot_rows = static_cast<int>(slots.size(1));
+  }
 
   // Token tile: enough n8 tiles for the largest possible per-expert batch
   // (all T tokens), capped at 64 tokens per pass.
