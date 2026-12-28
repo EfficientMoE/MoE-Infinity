@@ -425,8 +425,10 @@ def _grouped_down_kernel(
 @triton.jit
 def _slot_reduce_kernel(
     slot_ptr,
+    ids_ptr,
     out_ptr,
     H,
+    E,
     TOP_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
@@ -436,9 +438,13 @@ def _slot_reduce_kernel(
     mask = offs < H
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for j in range(0, TOP_K):
+        # Invalid routes leave their slots uninitialized. Keep IDs at full
+        # width so a large int64 ID cannot wrap to a valid expert.
+        expert = tl.load(ids_ptr + t * TOP_K + j)
+        valid = mask & (expert >= 0) & (expert < E)
         acc += tl.load(
             slot_ptr + (t * TOP_K + j) * H + offs,
-            mask=mask,
+            mask=valid,
             other=0.0,
         )
     tl.store(out_ptr + t * H + offs, acc, mask=mask)
@@ -560,7 +566,8 @@ def _run_chunk(
         num_stages=2,
     )
 
-    slot_out = torch.zeros((routes, H), dtype=torch.float32, device=dev)
+    # The down projection writes every valid slot exactly once.
+    slot_out = torch.empty((routes, H), dtype=torch.float32, device=dev)
     _grouped_down_kernel[(KH * max_blocks,)](
         ptr_table,
         order,
@@ -580,13 +587,16 @@ def _run_chunk(
         BLOCK_N=_BLOCK,
         BLOCK_K=_BLOCK,
         num_warps=warps,
-        num_stages=2,
+        # Extra staging improves prefill throughput but adds decode latency.
+        num_stages=3 if bm >= 32 else 2,
     )
 
     _slot_reduce_kernel[(T_c, KH)](
         slot_out,
+        ids_c,
         out_c,
         H,
+        E,
         TOP_K=k,
         BLOCK_H=_BLOCK,
         num_warps=4,

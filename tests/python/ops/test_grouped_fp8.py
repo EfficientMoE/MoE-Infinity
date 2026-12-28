@@ -319,6 +319,45 @@ def test_grouped_fp8_invalid_ids_zero_contribution():
 @requires_cuda
 @requires_fp8
 @requires_triton
+def test_slot_reduce_masks_poisoned_invalid_slots():
+    _skip_unless_supported()
+    T, k, H, E = 4, 3, 256, 4
+    KH = H // 128
+    # _grouped_down_kernel never writes invalid-route slots, so the reduction
+    # must never read them: poison every slot with NaN first.
+    slots = torch.full(
+        (T * k, H), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    ids = torch.full((T, k), -1, dtype=torch.int64, device="cuda")
+    # Row 0: valid neighbouring slots 0 and 2 around an invalid NaN slot 1.
+    ids[0, 0] = 1
+    ids[0, 1] = -1
+    ids[0, 2] = 3
+    slots[0 * k + 0] = 1.5
+    slots[0 * k + 2] = 2.25
+    # Row 1: invalid ids include a negative and int64 values >= 2**32 (which
+    # would alias expert 0 if the id were truncated to int32).
+    ids[1, 0] = 2**32
+    ids[1, 1] = -7
+    ids[1, 2] = 2**32 + 1
+    # Row 2: all-invalid row, must reduce to an exact zero row.
+    # Row 3: one valid slot surrounded by poisoned invalid slots.
+    ids[3, 1] = 0
+    slots[3 * k + 1] = -4.75
+    out = torch.full((T, H), float("nan"), dtype=torch.float32, device="cuda")
+    gf._slot_reduce_kernel[(T, KH)](
+        slots, ids, out, H, E, TOP_K=k, BLOCK_H=128, num_warps=4
+    )
+    expected = torch.zeros((T, H), dtype=torch.float32, device="cuda")
+    expected[0] = 1.5 + 2.25
+    expected[3] = -4.75
+    assert torch.isfinite(out).all()
+    assert torch.equal(out, expected)
+
+
+@requires_cuda
+@requires_fp8
+@requires_triton
 def test_grouped_fp8_int32_ids_and_pointer_table_contract():
     _skip_unless_supported()
     T, E, k, H, I = 40, 4, 2, 256, 128
