@@ -3,7 +3,7 @@
 Prepared 2026-09-30. Decision owner: maintainer. The Phase-2 spec
 (`docs/superpowers/plans/2026-09-30-issue-234-phase2-expert-drop.md`) blocks
 merge of `feat/expert-drop-on-miss` until this checkpoint is accepted or
-replaced. Full raw data: `.sisyphus/evidence/gpu-followups-2026-09-30.md`.
+replaced. The original run stored raw data outside the tracked repository at `.sisyphus/evidence/gpu-followups-2026-09-30.md`.
 
 ## What is ready
 

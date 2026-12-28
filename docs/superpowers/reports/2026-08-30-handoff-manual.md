@@ -44,7 +44,7 @@ CUDA_HOME=/usr/local/cuda-13.0 CUDA_VISIBLE_DEVICES=3 \
 2. **FlashInfer workspace overflow (next).** After (1), chunked runs its FIRST chunk then chunk 2 dies: `aligned_alloc: Buffer overflow allocating batch_prefill_tmp_s (1 MiB), 0 bytes available`. Bump/size `_WORKSPACE_SIZE_BYTES` (`moe_infinity/runtime/flashinfer_utils.py:19`, currently `128*1024*1024`) for chunked append-attention.
 3. **Whole-prefill regression risk.** Binding the store also moves whole-prefill onto the bound-store FlashInfer wrapper. After (1)+(2), re-verify whole-prefill still generates AND chunked handles a >256-token prompt through multiple chunks + decode.
 
-**Verify + A/B:** `$WT/_run178.sh` launches baseline (whole, :8001, GPU0) + candidate (chunked, :8002, GPU5) + client (`benchmarks/serving/chunked_prefill_latency.py`) and writes `/tmp/w1_178.{ok,fail}` + `$R/178_ab.json` (`$R=/mnt/raid0nvme0/leyang/moe-bench-results`). Edit its GPU ids to 3/4 to avoid the stale ones.
+**Verify + A/B:** `$WT/_run178.sh` launches baseline (whole, :8001, GPU0) + candidate (chunked, :8002, GPU5) + client (`benchmarks/serving/chunked_prefill_latency.py`) and writes `/tmp/w1_178.{ok,fail}` + `$R/178_ab.json` (`$R=/mnt/raid0nvme0/leyang/moe-bench-results`). Select two currently available GPUs before running the script.
 
 ## Follow-up 2 — #181 prefix-reuse parity (needs reference HW)
 
