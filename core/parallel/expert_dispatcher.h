@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -544,6 +545,14 @@ class ExpertDispatcher : public base::noncopyable {
 
   std::mutex output_mutex_;
   std::mutex accum_mutex_;
+  // Guards the lifetime of hidden_states_/router_mask_/router_weight_ and the
+  // input-ready event against SetInputs replacing or re-recording them while
+  // an exec worker has passed its stale-generation check but has not yet read
+  // them. GPUExecFunc holds a shared_lock for the whole queued item; SetInputs
+  // holds unique_lock from before its failed-generation drain through the
+  // replacement (and event record). Lock order: input_lifetime_mutex_ ->
+  // accum_mutex_ -> route_state_mutex_.
+  std::shared_mutex input_lifetime_mutex_;
 
   void SyncExecStreamsWithCurrent();
 

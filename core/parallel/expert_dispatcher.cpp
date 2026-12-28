@@ -1546,6 +1546,12 @@ void ExpertDispatcher::GPUExecFunc(int gpu_id, int thread_idx) {
       }
     } exec_guard{this, gpu_id};
 
+    // Keep the current inputs alive for the whole item so SetInputs cannot
+    // replace hidden_states_/router_mask_/router_weight_ or re-record the
+    // input-ready event between the stale check and the reads below.
+    // Lock order: input_lifetime_mutex_ -> accum_mutex_ -> route_state_mutex_.
+    std::shared_lock<std::shared_mutex> input_lock(input_lifetime_mutex_);
+
     if (args.group) {
       GroupedExec(args, gpu_id, stream);
       continue;
@@ -1793,6 +1799,16 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
       // next dispatch of this expert would fail its exec_state CAS.
       stale_straggler = IsStaleGeneration(args.generation);
       if (!stale_straggler) {
+        {
+          // Record on the actual accumulator stream, including peer output.
+          const auto exec = c10::cuda::getCurrentCUDAStream(
+                                final_hidden_states_.device().index())
+                                .unwrap();
+          if (accum_slots_.defined()) {
+            accum_slots_.record_stream(exec);
+            accum_slot_index_.record_stream(exec);
+          }
+        }
         int64_t batch_size = hidden_states_.size(0);
         if (output_tensor.device() != final_hidden_states_.device()) {
           // Host-staging / overflow fallback can land an expert output on CPU
@@ -1859,19 +1875,6 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
                 std::string("OutputFunc: cross-device accumulate ordering "
                             "failed: ") +
                 cudaGetErrorString(acc_status));
-          }
-        }
-        {
-          // Record on the actual accumulator stream, including peer output.
-          const auto exec =
-              c10::cuda::getCurrentCUDAStream(acc_device).unwrap();
-          router_weight_.record_stream(exec);
-          router_mask_.record_stream(exec);
-          if (accum_slots_.defined()) {
-            accum_slots_.record_stream(exec);
-            accum_slot_index_.record_stream(exec);
-          } else {
-            final_hidden_states_.record_stream(exec);
           }
         }
 
@@ -2257,27 +2260,19 @@ void ExpertDispatcher::GroupedExec(ExecArgs& args, int gpu_id,
       // Same straggler rule as OutputFunc.
       stale_group = IsStaleGeneration(generation);
       if (!stale_group) {
+        {
+          // Internal slot tensors are released before stream destruction.
+          const auto exec =
+              c10::cuda::getStreamFromExternal(stream, gpu_id).unwrap();
+          if (accum_slots_.defined()) {
+            accum_slots_.record_stream(exec);
+            accum_slot_index_.record_stream(exec);
+          }
+        }
         grouped_moe_decode_pro6000(hidden_states_, router_mask_, router_weight_,
                                    table, inter, kcap, final_hidden_states_,
                                    false, stream, accum_slots_,
                                    accum_slot_index_, accum_slot_count_);
-        {
-          // The kernel stores into the slots (slot mode) or atomically adds
-          // into final_hidden_states_ (atomic mode) on `stream`: keep that
-          // memory from being reused before it completes, especially when a
-          // later retry's SetInputs replaces it after a failed dispatch.
-          const auto exec =
-              c10::cuda::getStreamFromExternal(stream, gpu_id).unwrap();
-          hidden_states_.record_stream(exec);
-          router_mask_.record_stream(exec);
-          router_weight_.record_stream(exec);
-          if (accum_slots_.defined()) {
-            accum_slots_.record_stream(exec);
-            accum_slot_index_.record_stream(exec);
-          } else {
-            final_hidden_states_.record_stream(exec);
-          }
-        }
 
         cudaEvent_t output_done = AcquireCompletionEvent(gpu_id);
         int event_fault =
@@ -2544,6 +2539,20 @@ void ExpertDispatcher::SetInputs(const torch::Tensor& hidden_states,
   TORCH_CHECK(!route_pending_.load(std::memory_order_acquire) &&
                   pending_.load(std::memory_order_acquire) == 0,
               "SetInputs: previous dispatch is still active");
+  // A failed launch can leave GPU work without a completion event.
+  // Caller-owned tensors may outlive our private streams, so never attach
+  // those streams to their allocator records. Only on retry, wait for the
+  // last writer to finish submitting, then drain the previous accumulator
+  // device without holding accum_mutex_. The normal dispatch path stays
+  // asynchronous. Held exclusively across the drain and the replacement so no
+  // exec worker is still reading the old inputs (see input_lifetime_mutex_).
+  // Lock order: input_lifetime_mutex_ -> accum_mutex_ -> route_state_mutex_.
+  std::unique_lock<std::shared_mutex> input_lock(input_lifetime_mutex_);
+  if (failed_generation_.load(std::memory_order_acquire) != 0 &&
+      final_hidden_states_.defined()) {
+    c10::cuda::CUDAGuard previous(final_hidden_states_.device());
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
   // Everything below belongs to the device that holds hidden_states: the
   // accumulator, the zero index and the input-ready event are created with that
   // device current, and the event is recorded on that device's current stream.
