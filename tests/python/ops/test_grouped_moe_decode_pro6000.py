@@ -257,7 +257,13 @@ def _grouped_eligible(experts, hidden_device=0):
 
 
 def _make_dispatcher(
-    tmp_path, num_experts, hidden, inter, generator, device_memory_ratio=0.5
+    tmp_path,
+    num_experts,
+    hidden,
+    inter,
+    generator,
+    device_memory_ratio=0.5,
+    num_threads=4,
 ):
     try:
         from moe_infinity.runtime.model_offload import _load_prefetch_lib
@@ -298,7 +304,7 @@ def _make_dispatcher(
         ]
     )
     dispatcher = prefetch_lib.expert_dispatcher(
-        num_experts, 1, DTYPE_BF16, DEEPSEEK_EXPERT_TYPE, 4
+        num_experts, 1, DTYPE_BF16, DEEPSEEK_EXPERT_TYPE, num_threads
     )
     for e, ids in enumerate(expert_tensor_ids):
         dispatcher.register_expert(0, e, ids, "")
