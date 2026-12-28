@@ -69,6 +69,8 @@ _POLICY_PROMOTION_THRESHOLD = 0.7
 _POLICY_DEMOTION_THRESHOLD = 0.3
 _POLICY_PROMOTE_COOLDOWN = 0
 _POLICY_DEMOTE_COOLDOWN = 0
+DEFAULT_PROMOTION_THRESHOLD = _POLICY_PROMOTION_THRESHOLD
+DEFAULT_DEMOTION_THRESHOLD = _POLICY_DEMOTION_THRESHOLD
 _FP8_FORMAT = ExpertFormat.FP8_E4M3_BLOCK128
 
 
@@ -89,6 +91,8 @@ class PolicySelection:
     modeled_payload_bytes: int
     accounted_bytes: int
     budget_bytes: int
+    promotion_threshold: float = DEFAULT_PROMOTION_THRESHOLD
+    demotion_threshold: float = DEFAULT_DEMOTION_THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -199,6 +203,38 @@ def default_budget_bytes(
     return total_fp8 + max(0, total_bf16 - total_fp8) // 2
 
 
+def validate_promotion_threshold(value: object) -> float:
+    """Return a finite promotion threshold in [0, 1] or raise ValueError."""
+    if isinstance(value, bool):
+        raise ValueError(
+            "promotion threshold must be a finite number in [0, 1]"
+        )
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "promotion threshold must be a finite number in [0, 1]"
+        ) from exc
+    if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
+        raise ValueError(
+            "promotion threshold must be a finite number in [0, 1]"
+        )
+    return threshold
+
+
+def effective_policy_thresholds(
+    promotion_threshold: float,
+) -> Tuple[float, float]:
+    """Derive effective promotion and demotion thresholds for an experiment.
+
+    Demotion stays at the original 0.3 unless the sweep lowers promotion below
+    it, in which case demotion follows promotion down (including zero).
+    """
+    promotion = validate_promotion_threshold(promotion_threshold)
+    demotion = max(0.0, min(DEFAULT_DEMOTION_THRESHOLD, promotion))
+    return promotion, demotion
+
+
 def select_policy_formats(
     layer_id: int,
     catalog: Mapping[ExpertKey, Mapping[ExpertFormat, int]],
@@ -209,7 +245,11 @@ def select_policy_formats(
     bf16_bytes: Mapping[int, int],
     fp8_bytes: Mapping[int, int],
     metric: str,
+    promotion_threshold: float = DEFAULT_PROMOTION_THRESHOLD,
 ) -> PolicySelection:
+    promotion_threshold, demotion_threshold = effective_policy_thresholds(
+        promotion_threshold
+    )
     if int(tokens) <= 0:
         raise ValueError("tokens must be positive")
     if set(bf16_bytes) != set(fp8_bytes):
@@ -223,8 +263,8 @@ def select_policy_formats(
     policy = AdaptivePrecisionPolicy(
         int(budget_bytes),
         _POLICY_DECAY,
-        _POLICY_PROMOTION_THRESHOLD,
-        _POLICY_DEMOTION_THRESHOLD,
+        promotion_threshold,
+        demotion_threshold,
         _POLICY_PROMOTE_COOLDOWN,
         _POLICY_DEMOTE_COOLDOWN,
         catalog,
@@ -263,6 +303,8 @@ def select_policy_formats(
         modeled_payload_bytes=int(payload),
         accounted_bytes=int(plan.accounted_bytes),
         budget_bytes=int(budget_bytes),
+        promotion_threshold=promotion_threshold,
+        demotion_threshold=demotion_threshold,
     )
 
 

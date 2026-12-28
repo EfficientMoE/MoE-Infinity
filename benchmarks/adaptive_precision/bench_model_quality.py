@@ -29,6 +29,7 @@ import torch
 from benchmarks.adaptive_precision.bench_router_mass import (
     CALIBRATION_OVERLAP_WINDOW,
     CALIBRATION_TEXT,
+    DEFAULT_PROMOTION_THRESHOLD,
     EvalMetrics,
     ExpertWeightSwapper,
     _assert_disjoint_token_windows,
@@ -37,8 +38,10 @@ from benchmarks.adaptive_precision.bench_router_mass import (
     collect_gate_observations,
     compute_eval_metrics,
     default_budget_bytes,
+    effective_policy_thresholds,
     next_token_predictions,
     select_policy_formats,
+    validate_promotion_threshold,
 )
 from moe_infinity.memory.adaptive_precision_policy import ExpertKey
 from moe_infinity.runtime.expert_precision import ExpertFormat
@@ -370,6 +373,14 @@ def _tokenize_one(tokenizer, text: str, label: str) -> torch.Tensor:
 
 
 def run_model_quality(args: argparse.Namespace) -> Dict[str, object]:
+    promotion = getattr(
+        args, "promotion_threshold", DEFAULT_PROMOTION_THRESHOLD
+    )
+    if promotion is None:
+        promotion = DEFAULT_PROMOTION_THRESHOLD
+    promotion_threshold, demotion_threshold = effective_policy_thresholds(
+        promotion
+    )
     decode_tokens = int(args.decode_tokens)
     if decode_tokens < 1:
         raise ValueError("--decode-tokens must be >= 1")
@@ -469,6 +480,7 @@ def run_model_quality(args: argparse.Namespace) -> Dict[str, object]:
                 bf16_bytes=data.bf16_bytes,
                 fp8_bytes=data.fp8_payload_bytes,
                 metric="count",
+                promotion_threshold=promotion_threshold,
             )
             mass_selection = select_policy_formats(
                 layer_id,
@@ -479,6 +491,7 @@ def run_model_quality(args: argparse.Namespace) -> Dict[str, object]:
                 bf16_bytes=data.bf16_bytes,
                 fp8_bytes=data.fp8_payload_bytes,
                 metric="router_mass",
+                promotion_threshold=promotion_threshold,
             )
             if count_selection.budget_bytes != mass_selection.budget_bytes:
                 raise RuntimeError("policies disagree on per-layer budget")
@@ -592,6 +605,8 @@ def run_model_quality(args: argparse.Namespace) -> Dict[str, object]:
         "num_layers": num_layers,
         "num_experts": num_experts,
         "decode_tokens": decode_tokens,
+        "promotion_threshold": promotion_threshold,
+        "demotion_threshold": demotion_threshold,
         "autoregressive_prompt_prefix_tokens": AUTOREGRESSIVE_PROMPT_TOKENS,
         "calibration": {
             "text_sha256": _text_sha256(CALIBRATION_TEXT),
@@ -611,6 +626,13 @@ def run_model_quality(args: argparse.Namespace) -> Dict[str, object]:
         "layers": layer_reports,
         "arms": arm_results,
     }
+
+
+def _promotion_threshold_argument(value: str) -> float:
+    try:
+        return validate_promotion_threshold(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -646,6 +668,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Fixed-length greedy autoregressive suffix tokens per passage "
             f"(default: {DEFAULT_DECODE_TOKENS})."
+        ),
+    )
+    parser.add_argument(
+        "--promotion-threshold",
+        type=_promotion_threshold_argument,
+        default=DEFAULT_PROMOTION_THRESHOLD,
+        help=(
+            "Promotion hotness threshold in [0, 1] shared by the count and "
+            "router-mass policies; effective demotion is "
+            "min(0.3, promotion). Zero makes every expert eligible, so "
+            "remaining budget slots fill even with zero routing signal "
+            f"(default: {DEFAULT_PROMOTION_THRESHOLD})."
         ),
     )
     parser.add_argument(
