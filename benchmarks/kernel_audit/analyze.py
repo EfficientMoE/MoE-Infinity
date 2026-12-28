@@ -23,6 +23,8 @@ IMPL_PREC = defaultdict(
 )
 # e2m1 x e4m3 block-scaled mma.sync (kind::mxf8f6f4) issues at the FP8 rate.
 IMPL_PREC["v4_fp4_native"] = "fp8"
+# experimental grouped block-128 FP8 layer (e4m3 x e4m3)
+IMPL_PREC["fp8_grouped"] = "fp8"
 
 SAT = 0.80  # "saturated" threshold (fraction of ceiling)
 
@@ -464,6 +466,7 @@ def main() -> None:
         ("expert_layer", None),
         ("expert_layer_graph", None),
         ("expert_grouped", None),
+        ("fp8_grouped", None),
         ("expert_real", None),
         ("gptoss_loop", None),
         ("attn_prefill", "attn_prefill"),
