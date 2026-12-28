@@ -241,8 +241,11 @@ class ExpertDispatcher : public base::noncopyable {
     // Destructor-only synchronization: drain every device so no in-flight
     // kernel, stream callback, or completion event still references the
     // modules, streams, or events destroyed below.
-    bool drained = true;
-    for (int device = 0; device < kNumDevices(); ++device) {
+    // One fetch stream was created per device. A fresh CUDA enumeration
+    // can fail after a device error, even when workers used those devices.
+    const int device_count = static_cast<int>(fetch_streams_.size());
+    bool drained = device_count > 0;
+    for (int device = 0; device < device_count; ++device) {
       if (cudaSetDevice(device) != cudaSuccess ||
           cudaDeviceSynchronize() != cudaSuccess) {
         drained = false;
@@ -282,7 +285,7 @@ class ExpertDispatcher : public base::noncopyable {
     accum_slot_index_ = torch::Tensor();
     // Destroy every stream/event/module with its own device current (the
     // drain loop above leaves the last device current). Objects were created
-    // under cudaSetDevice(i % kNumDevices()) in the constructor, or, for the
+    // under cudaSetDevice(i % device_count) in the constructor, or, for the
     // pools, under the device they are keyed by.
     for (auto& completion_pool : completion_event_pool_) {
       cudaSetDevice(completion_pool.first);
@@ -291,7 +294,7 @@ class ExpertDispatcher : public base::noncopyable {
       }
     }
     for (std::size_t i = 0; i < exec_streams_.size(); ++i) {
-      cudaSetDevice(static_cast<int>(i) % kNumDevices());
+      if (device_count > 0) cudaSetDevice(static_cast<int>(i) % device_count);
       cudaStreamDestroy(exec_streams_[i]);
     }
     for (std::size_t i = 0; i < fetch_streams_.size(); ++i) {
@@ -299,7 +302,7 @@ class ExpertDispatcher : public base::noncopyable {
       cudaStreamDestroy(fetch_streams_[i]);
     }
     for (std::size_t i = 0; i < exec_done_events_.size(); ++i) {
-      cudaSetDevice(static_cast<int>(i) % kNumDevices());
+      if (device_count > 0) cudaSetDevice(static_cast<int>(i) % device_count);
       cudaEventDestroy(exec_done_events_[i]);
     }
     for (std::size_t d = 0; d < input_ready_events_.size(); ++d) {
@@ -308,7 +311,7 @@ class ExpertDispatcher : public base::noncopyable {
       cudaEventDestroy(input_ready_events_[d]);
     }
     for (std::size_t i = 0; i < modules_.size(); ++i) {
-      cudaSetDevice(static_cast<int>(i) % kNumDevices());
+      if (device_count > 0) cudaSetDevice(static_cast<int>(i) % device_count);
       delete modules_[i];
     }
     cudaSetDevice(dtor_previous_device);
