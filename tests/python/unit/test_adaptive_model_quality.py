@@ -13,6 +13,7 @@ import torch
 from benchmarks.adaptive_precision.bench_model_quality import (
     DEFAULT_DECODE_TOKENS,
     DEFAULT_HELD_OUT_TEXTS,
+    DEFAULT_PROMOTION_THRESHOLD,
     ModelWeightSwapper,
     _assert_no_calibration_overlap,
     _format_result_json,
@@ -21,13 +22,18 @@ from benchmarks.adaptive_precision.bench_model_quality import (
     build_arg_parser,
     collect_bf16_gate_observations,
     compare_greedy_suffix,
+    effective_policy_thresholds,
     greedy_autoregressive_suffix,
+    run_model_quality,
+    validate_promotion_threshold,
 )
 from benchmarks.adaptive_precision.bench_router_mass import (
     EvalMetrics,
     compute_eval_metrics,
     next_token_predictions,
+    select_policy_formats,
 )
+from moe_infinity.memory.adaptive_precision_policy import ExpertKey
 from moe_infinity.runtime.expert_precision import ExpertFormat
 
 
@@ -306,3 +312,179 @@ def test_gate_hooks_are_removed_when_calibration_forward_fails():
             [2],
         )
     assert gate._forward_hooks == {}
+
+
+_FP8 = ExpertFormat.FP8_E4M3_BLOCK128
+
+
+def _policy_selection_inputs():
+    layer_id = 0
+    expert_ids = (0, 1, 2)
+    bf16_bytes = {eid: 100 for eid in expert_ids}
+    fp8_bytes = {eid: 50 for eid in expert_ids}
+    catalog = {
+        ExpertKey(layer_id, eid): {
+            _FP8: fp8_bytes[eid],
+            ExpertFormat.BF16: bf16_bytes[eid],
+        }
+        for eid in expert_ids
+    }
+    return layer_id, catalog, bf16_bytes, fp8_bytes
+
+
+def test_promotion_threshold_cli_defaults_and_custom_value():
+    parser = build_arg_parser()
+    default_args = parser.parse_args(["--checkpoint", "/tmp/local-olmoe"])
+    assert DEFAULT_PROMOTION_THRESHOLD == 0.7
+    assert default_args.promotion_threshold == 0.7
+
+    custom = parser.parse_args(
+        [
+            "--checkpoint",
+            "/tmp/local-olmoe",
+            "--promotion-threshold",
+            "0.35",
+        ]
+    )
+    assert custom.promotion_threshold == 0.35
+
+
+def test_promotion_threshold_validation_and_effective_demotion():
+    assert effective_policy_thresholds(0.7) == (0.7, 0.3)
+    assert effective_policy_thresholds(0.5) == (0.5, 0.3)
+    assert effective_policy_thresholds(0.2) == (0.2, 0.2)
+    assert effective_policy_thresholds(0.0) == (0.0, 0.0)
+    assert effective_policy_thresholds(1.0) == (1.0, 0.3)
+    assert validate_promotion_threshold("0.4") == 0.4
+
+    bad_values = (
+        -0.01,
+        1.01,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        None,
+        "nan",
+    )
+    for bad in bad_values:
+        with pytest.raises(ValueError, match="promotion threshold"):
+            validate_promotion_threshold(bad)
+
+    parser = build_arg_parser()
+    for raw in ("-0.1", "1.1", "nan", "inf", "not-a-number"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(
+                [
+                    "--checkpoint",
+                    "/tmp/local-olmoe",
+                    "--promotion-threshold",
+                    raw,
+                ]
+            )
+    with pytest.raises(ValueError, match="promotion threshold"):
+        run_model_quality(SimpleNamespace(promotion_threshold=1.5))
+
+
+def test_promotion_threshold_changes_count_and_mass_with_shared_budget():
+    layer_id, catalog, bf16_bytes, fp8_bytes = _policy_selection_inputs()
+    count_observations = {
+        ExpertKey(layer_id, 0): 10,
+        ExpertKey(layer_id, 1): 4,
+        ExpertKey(layer_id, 2): 0,
+    }
+    mass_observations = {
+        ExpertKey(layer_id, 0): 10.0,
+        ExpertKey(layer_id, 1): 4.0,
+        ExpertKey(layer_id, 2): 0.0,
+    }
+    budget_bytes = 250
+
+    for metric, observations in (
+        ("count", count_observations),
+        ("router_mass", mass_observations),
+    ):
+        common = {
+            "catalog": catalog,
+            "observations": observations,
+            "tokens": 14,
+            "bf16_bytes": bf16_bytes,
+            "fp8_bytes": fp8_bytes,
+            "metric": metric,
+        }
+        default = select_policy_formats(
+            layer_id, budget_bytes=budget_bytes, **common
+        )
+        explicit_default = select_policy_formats(
+            layer_id,
+            budget_bytes=budget_bytes,
+            promotion_threshold=0.7,
+            **common,
+        )
+        lowered = select_policy_formats(
+            layer_id,
+            budget_bytes=budget_bytes,
+            promotion_threshold=0.4,
+            **common,
+        )
+
+        assert default.formats == explicit_default.formats
+        assert default.bf16_expert_ids == (0,)
+        assert default.modeled_payload_bytes == 200
+        assert lowered.bf16_expert_ids == (0, 1)
+        assert lowered.modeled_payload_bytes == 250
+        assert default.budget_bytes == lowered.budget_bytes == budget_bytes
+        assert default.promotion_threshold == 0.7
+        assert default.demotion_threshold == 0.3
+        assert lowered.promotion_threshold == 0.4
+        assert lowered.demotion_threshold == 0.3
+
+    with pytest.raises(ValueError, match="promotion threshold"):
+        select_policy_formats(
+            layer_id,
+            budget_bytes=budget_bytes,
+            promotion_threshold=1.5,
+            **{
+                "catalog": catalog,
+                "observations": count_observations,
+                "tokens": 14,
+                "bf16_bytes": bf16_bytes,
+                "fp8_bytes": fp8_bytes,
+                "metric": "count",
+            },
+        )
+
+
+def test_zero_promotion_threshold_fills_remaining_slots_with_zero_signal():
+    layer_id, catalog, bf16_bytes, fp8_bytes = _policy_selection_inputs()
+    budget_bytes = 250
+
+    for metric, zero_value in (("count", 0), ("router_mass", 0.0)):
+        observations = {
+            ExpertKey(layer_id, eid): zero_value for eid in (0, 1, 2)
+        }
+        common = {
+            "catalog": catalog,
+            "observations": observations,
+            "tokens": 14,
+            "bf16_bytes": bf16_bytes,
+            "fp8_bytes": fp8_bytes,
+            "metric": metric,
+        }
+        default = select_policy_formats(
+            layer_id, budget_bytes=budget_bytes, **common
+        )
+        zero = select_policy_formats(
+            layer_id,
+            budget_bytes=budget_bytes,
+            promotion_threshold=0.0,
+            **common,
+        )
+
+        assert default.bf16_expert_ids == ()
+        assert default.modeled_payload_bytes == 150
+        assert zero.bf16_expert_ids == (0, 1)
+        assert zero.modeled_payload_bytes == budget_bytes
+        assert zero.budget_bytes == budget_bytes
+        assert zero.promotion_threshold == 0.0
+        assert zero.demotion_threshold == 0.0

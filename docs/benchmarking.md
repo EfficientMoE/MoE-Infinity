@@ -680,6 +680,28 @@ python -m benchmarks.adaptive_precision.bench_model_quality \
     --output /tmp/model-quality-234.json
 ```
 
+To sweep the promotion threshold reproducibly, pass one finite value in
+`[0, 1]` with `--promotion-threshold`. The same threshold is applied to both
+the count and router-mass policies under the same per-layer budget, and the
+JSON report records the effective `promotion_threshold` and
+`demotion_threshold`. The default is `0.7` with demotion `0.3`. A lower
+promotion threshold also lowers demotion to `min(0.3, promotion)` (down to
+zero). A threshold of `0` makes every expert eligible even when its routing
+signal is zero, so the policy fills the remaining budget slots instead of
+leaving them unused. Invalid, nonfinite, or out-of-range values fail before
+loading the checkpoint or touching the GPU.
+
+```bash
+for threshold in 0.7 0.4 0.2 0.0; do
+    python -m benchmarks.adaptive_precision.bench_model_quality \
+        --checkpoint /path/to/local/OLMoE-checkpoint \
+        --eval-file benchmarks/adaptive_precision/eval_passages.txt \
+        --decode-tokens 12 \
+        --promotion-threshold "$threshold" \
+        --output "/tmp/model-quality-234-t${threshold}.json"
+done
+```
+
 Next-token agreement vs BF16 is derived from an integer match count divided
 by the number of evaluated tokens in Python, so BF16 self-agreement is exactly
 `1.0`. Nonfinite logits or NLL fail the run, and JSON serialization refuses
