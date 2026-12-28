@@ -19,6 +19,7 @@
 #include "utils/logger.h"
 #include "model/model_topology.h"
 #include "model/moe.h"
+#include "kernel/accum_slots.h"
 #include "kernel/grouped_moe_decode_pro6000.h"
 #include "kernel/fused_moe_mlp.h"
 
@@ -385,6 +386,16 @@ ExpertDispatcher::ExpertDispatcher(int num_experts, int num_layers, int dtype,
   if (const char* grouped = std::getenv("MOE_GROUPED_DECODE")) {
     if (std::string(grouped) == "0") grouped_enabled_.store(false);
   }
+  if (const char* det = std::getenv("MOE_DETERMINISTIC_ACCUM")) {
+    if (std::string(det) == "0") det_accum_enabled_.store(false);
+  }
+  if (const char* bytes = std::getenv("MOE_DETERMINISTIC_ACCUM_BYTES")) {
+    char* end = nullptr;
+    const long long value = std::strtoll(bytes, &end, 10);
+    if (end != bytes && *end == '\0' && value >= 0) {
+      det_accum_budget_bytes_.store(value);
+    }
+  }
   grouped_pending_.resize(kNumDevices());
   for (int i = 0; i < kNumDevices(); ++i) {
     grouped_pro6000_ok_.push_back(grouped_moe_decode_pro6000_device_ok(i));
@@ -718,6 +729,12 @@ void ExpertDispatcher::Enqueue(CallArgs& args) {
   // std::unique_lock<std::mutex> lock(mutexes_[MUTEX_TYPE::INPUT_MUTEX]);
   int layer_idx = args.layer_idx;
   int expert_idx = args.expert_idx;
+  // Snapshot the input metadata once, before any queue push. RouteFunc holds
+  // input_lifetime_mutex_ shared through Enqueue, so hidden_states_ belongs to
+  // this item's generation; fetch workers later consume only these fields.
+  args.batch_size = hidden_states_.size(0);
+  args.out_dtype = c10::typeMetaToScalarType(hidden_states_.dtype());
+  args.input_device = args.remote ? CPU_DEVICE : hidden_states_.device();
   auto expert_node = experts_[expert_idx][layer_idx];
   if (manager_enabled_ && !ApplyPrecisionTarget(expert_node, args.gpu_id)) {
     DLOG_WARN("adaptive precision target failed; using current generation");
@@ -759,8 +776,19 @@ void ExpertDispatcher::Enqueue(CallArgs& args) {
         PushOrThrow(input_queue_[args.gpu_id], args, "input queue");
         return;
       }
+      // A retirement publishes IDLE before it drops the pending count, so a
+      // zero count observed here does not rule out that the node became IDLE
+      // just after our CAS failed. Re-read the node state (acquire, pairing
+      // with the retirement's release store): if it is IDLE now the claim can
+      // simply be retried instead of aborting. Only a node that is still
+      // non-IDLE with no retirement pending can never be released.
       if (pending_retirement_callbacks_.load(std::memory_order_acquire) == 0 ||
           main_thread_stop_flag_.load(std::memory_order_acquire)) {
+        if (expert_node->node->exec_state.load(std::memory_order_acquire) ==
+            NodeExecState::IDLE) {
+          expected = NodeExecState::IDLE;
+          continue;
+        }
         DLOG_FATAL(
             "ExpertDispatcher::Enqueue: exec_state CAS failed (expert_idx ",
             expert_idx, " layer_idx ", layer_idx, " node ",
@@ -817,14 +845,14 @@ void ExpertDispatcher::Enqueue(CallArgs& args) {
     DLOG_DEBUG("cache_hit_immediate: expert_idx ", args.expert_idx,
                " layer_idx ", args.layer_idx, " gpu_id ", args.gpu_id);
 
-    auto original_device = (args.remote) ? CPU_DEVICE : hidden_states_.device();
+    auto original_device = args.input_device;
 
     ExecArgs exec_args;
     // exec_args.hidden_states = std::move(input);
     exec_args.expert_node = expert_node;
     expert_node->SetTensorsFromBlob(expert_node->node->device);
     exec_args.out_gpu_id = original_device.index();
-    exec_args.out_dtype = c10::typeMetaToScalarType(hidden_states_.dtype());
+    exec_args.out_dtype = args.out_dtype;
     exec_args.evict = false;
     exec_args.hit = true;
     exec_args.invocation_id = args.invocation_id;
@@ -1295,12 +1323,14 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
         throw std::runtime_error("injected fetch failure");
       }
 
+      // Fetch uses only the metadata stamped in Enqueue (before the input
+      // queue push), never hidden_states_: a late item of a failed generation
+      // must not describe the retry's inputs.
       auto device = CUDA_DEVICE(gpu_id);
-      auto original_device =
-          (args.remote) ? CPU_DEVICE : hidden_states_.device();
+      auto original_device = args.input_device;
       int64_t layer_idx = args.layer_idx;
       int64_t expert_idx = args.expert_idx;
-      int64_t batch_size = hidden_states_.size(0);
+      int64_t batch_size = args.batch_size;
 
       auto expert_node = experts_[expert_idx][layer_idx];
       failure.expert_node = expert_node;
@@ -1325,8 +1355,7 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
           ExecArgs exec_args;
           exec_args.expert_node = expert_node;
           exec_args.out_gpu_id = original_device.index();
-          exec_args.out_dtype =
-              c10::typeMetaToScalarType(hidden_states_.dtype());
+          exec_args.out_dtype = args.out_dtype;
           exec_args.evict = false;
           exec_args.hit = true;
           exec_args.generation = args.generation;
@@ -1531,7 +1560,7 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
         // exec_args.hidden_states = std::move(input);
         exec_args.expert_node = expert_node;
         exec_args.out_gpu_id = original_device.index();
-        exec_args.out_dtype = c10::typeMetaToScalarType(hidden_states_.dtype());
+        exec_args.out_dtype = args.out_dtype;
         exec_args.evict = gpu_overload_[gpu_id].load(std::memory_order_acquire);
         if (managed) {
           if (residency_ticket.valid &&
@@ -1611,6 +1640,12 @@ void ExpertDispatcher::GPUExecFunc(int gpu_id, int thread_idx) {
       }
     } exec_guard{this, gpu_id};
 
+    // Keep the current inputs alive for the whole item so SetInputs cannot
+    // replace hidden_states_/router_mask_/router_weight_ or re-record the
+    // input-ready event between the stale check and the reads below.
+    // Lock order: input_lifetime_mutex_ -> accum_mutex_ -> route_state_mutex_.
+    std::shared_lock<std::shared_mutex> input_lock(input_lifetime_mutex_);
+
     if (args.group) {
       GroupedExec(args, gpu_id, stream);
       continue;
@@ -1643,6 +1678,27 @@ void ExpertDispatcher::GPUExecFunc(int gpu_id, int thread_idx) {
     FailureContext failure{
         args.expert_node,        gpu_id,     args.cache_slot_reserved,
         args.cache_key_inserted, args.evict,
+    };
+    // Releases everything this item owns besides the node: its transfer event,
+    // its residency/execution leases and the transient overload flag. Called
+    // exactly once per item, either from the catch below or when OutputFunc
+    // reports a failed dispatch.
+    const auto release_item = [&]() noexcept {
+      if (args.transfer_event != nullptr) {
+        kCudaEventPool->Release(args.transfer_event);
+        args.transfer_event = nullptr;
+      }
+      if (args.execution_lease_id != 0 && kDemandResidencyClient != nullptr) {
+        kDemandResidencyClient->ReleaseLease(args.execution_lease_id);
+        args.execution_lease_id = 0;
+      }
+      if (args.residency_lease != 0 && kExpertResidencyManager) {
+        kExpertResidencyManager->ReleaseLease(args.residency_lease);
+        args.residency_lease = 0;
+      }
+      if (args.managed_transient) {
+        args.expert_node->node->is_overflow = false;
+      }
     };
     try {
       int exec_fault = static_cast<int>(DispatchFaultPoint::EXEC_WORKER);
@@ -1751,8 +1807,22 @@ void ExpertDispatcher::GPUExecFunc(int gpu_id, int thread_idx) {
                                                kernel_stop);
       }
       std::int64_t forward_return_host_ns = SteadyNowNs();
-      OutputFunc(args, output, token_mask, gpu_id, stream);
+      const bool output_ok =
+          OutputFunc(args, output, token_mask, gpu_id, stream);
       std::int64_t output_complete_host_ns = SteadyNowNs();
+      if (!output_ok) {
+        // OutputFunc failed the dispatch (it drained exec_stream before
+        // restoring the node). Release this item's event and leases once
+        // here instead of falling through as if the output had succeeded.
+        if (timing_pair != nullptr) {
+          timing.Quarantine(*timing_pair);
+          timing_pair = nullptr;
+        }
+        if (!retirement_quarantined_.load(std::memory_order_acquire)) {
+          release_item();
+        }
+        continue;
+      }
 
       if (timing_pair != nullptr) {
         timing_pair->pending.forward_return_host_ns = forward_return_host_ns;
@@ -1763,21 +1833,7 @@ void ExpertDispatcher::GPUExecFunc(int gpu_id, int thread_idx) {
       if (timing_pair != nullptr) {
         timing.Quarantine(*timing_pair);
       }
-      if (args.transfer_event != nullptr) {
-        kCudaEventPool->Release(args.transfer_event);
-        args.transfer_event = nullptr;
-      }
-      if (args.execution_lease_id != 0 && kDemandResidencyClient != nullptr) {
-        kDemandResidencyClient->ReleaseLease(args.execution_lease_id);
-        args.execution_lease_id = 0;
-      }
-      if (args.residency_lease != 0 && kExpertResidencyManager) {
-        kExpertResidencyManager->ReleaseLease(args.residency_lease);
-        args.residency_lease = 0;
-      }
-      if (args.managed_transient) {
-        args.expert_node->node->is_overflow = false;
-      }
+      release_item();
       FailDispatch(args.generation, std::current_exception(), {failure});
     }
   }
@@ -1836,7 +1892,12 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
 
     auto output_device =
         (args.out_gpu_id < 0) ? CPU_DEVICE : CUDA_DEVICE(args.out_gpu_id);
-    torch::Tensor output_tensor = output.to(output_device).to(torch::kFloat32);
+    // Slot mode stores the expert output (any float dtype) with its own
+    // conversion inside the store kernel; the atomic path converts here.
+    torch::Tensor output_tensor = output.to(output_device);
+    if (!accum_slot_active_.load(std::memory_order_acquire)) {
+      output_tensor = output_tensor.to(torch::kFloat32);
+    }
 
     int64_t expert_idx = args.expert_node->expert_idx;
 
@@ -1853,6 +1914,16 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
       // next dispatch of this expert would fail its exec_state CAS.
       stale_straggler = IsStaleGeneration(args.generation);
       if (!stale_straggler) {
+        {
+          // Record on the actual accumulator stream, including peer output.
+          const auto exec = c10::cuda::getCurrentCUDAStream(
+                                final_hidden_states_.device().index())
+                                .unwrap();
+          if (accum_slots_.defined()) {
+            accum_slots_.record_stream(exec);
+            accum_slot_index_.record_stream(exec);
+          }
+        }
         int64_t batch_size = hidden_states_.size(0);
         if (output_tensor.device() != final_hidden_states_.device()) {
           // Host-staging / overflow fallback can land an expert output on CPU
@@ -1860,7 +1931,30 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
           // before combining, else add_ faults on a host/cross-device pointer.
           output_tensor = output_tensor.to(final_hidden_states_.device());
         }
-        if (batch_size == 1) {
+        if (accum_slots_.defined()) {
+          // Deterministic accumulation: one kernel stores float(output) *
+          // router weight into this expert's own (token, rank) slots (or the
+          // dump row for a rank beyond the slot count). Each pair is written
+          // by exactly one expert, so no ordering between experts matters.
+          torch::Tensor token_indices =
+              batch_size == 1
+                  ? zero_index_.at(final_hidden_states_.device().index())
+                  : torch::nonzero(token_mask).squeeze(1);
+          if (!output_tensor.is_contiguous()) {
+            output_tensor = output_tensor.contiguous();
+          }
+          const auto out_type = output_tensor.scalar_type();
+          if (out_type != torch::kFloat32 && out_type != torch::kBFloat16 &&
+              out_type != torch::kFloat16) {
+            output_tensor = output_tensor.to(torch::kFloat32);
+          }
+          const int acc_device_index = final_hidden_states_.device().index();
+          accum_slot_store(
+              output_tensor, token_indices, expert_idx, router_weight_,
+              accum_slot_index_, accum_slots_, accum_slot_count_,
+              c10::cuda::getCurrentCUDAStream(acc_device_index).stream());
+        } else if (batch_size == 1) {
+          output_tensor = output_tensor.to(torch::kFloat32);
           // index_add_ accumulates with atomics, so it is race-free against
           // other exec streams and the grouped kernel adding into the same row.
           final_hidden_states_.index_add_(
@@ -1869,6 +1963,7 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
                   router_weight_.index({torch::indexing::Slice(), expert_idx})
                       .unsqueeze(1));
         } else {
+          output_tensor = output_tensor.to(torch::kFloat32);
           auto token_indices = torch::nonzero(token_mask).squeeze(1);
           auto weights =
               router_weight_.index({token_mask, expert_idx}).unsqueeze(1);
@@ -1933,6 +2028,26 @@ bool ExpertDispatcher::OutputFunc(ExecArgs args, torch::Tensor output,
     CompleteOne(args.generation);
     return true;
   } catch (...) {
+    // The expert forward (and any accumulation) was already enqueued on
+    // exec_stream, so it may still be reading this expert's device memory and
+    // the dispatch's tensors. Publishing IDLE (FailDispatch) now would hand
+    // the node to a new dispatch or eviction while that GPU work is still in
+    // flight. Keep the node claimed and the leases held until the stream has
+    // drained, then fail the dispatch; GPUExecFunc releases this item's
+    // leases once we return false.
+    if (exec_stream != nullptr) {
+      cudaError_t sync_status = cudaStreamSynchronize(exec_stream);
+      if (sync_status != cudaSuccess &&
+          cudaDeviceSynchronize() != cudaSuccess) {
+        // Completion cannot be proven. Keep the node claimed and its leases
+        // pinned until teardown, as on the grouped error path.
+        retirement_quarantined_.store(true, std::memory_order_release);
+        DLOG_ERROR("OutputFunc: failed to drain GPU work: ",
+                   cudaGetErrorString(sync_status));
+        FailDispatch(args.generation, std::current_exception());
+        return false;
+      }
+    }
     FailDispatch(args.generation, std::current_exception(), {failure});
     return false;
   }
@@ -1973,6 +2088,122 @@ void ExpertDispatcher::SetGroupedDecode(bool enabled, int top_k,
   grouped_activation_kind_.store(activation_kind, std::memory_order_release);
   grouped_enabled_.store(enabled, std::memory_order_release);
   grouped_top_k_.store(std::max(0, top_k), std::memory_order_release);
+}
+
+void ExpertDispatcher::SetDeterministicAccum(bool enabled,
+                                             std::int64_t budget_bytes) {
+  det_accum_enabled_.store(enabled, std::memory_order_release);
+  if (budget_bytes >= 0) {
+    det_accum_budget_bytes_.store(budget_bytes, std::memory_order_release);
+  }
+}
+
+// Builds the slot state of the dispatch SetInputs is preparing (accumulator
+// device current, caller stream current, accum_mutex_ held by the caller:
+// replacing accum_slots_/accum_slot_index_ must be serialized with OutputFunc
+// and GroupedExec writers of a failed or superseded generation).
+// Everything here is enqueued on the caller stream before the input-ready
+// event is recorded, so the exec streams that wait on that event see a
+// zero-filled buffer and the rank table.
+//
+// R (slots per token) is an upper bound, not the exact maximum number of
+// active experts per token: the exact value needs a device-to-host read of the
+// mask, which the caller must not do. R = min(top_k hint, num_experts), or
+// num_experts when no hint was set. With a hint a token may still have more
+// active experts than R (a mask wider than the hint); the slot buffer then has
+// one extra row for ranks >= R, OutputFunc and the grouped kernel add those
+// contributions atomically, and the dispatch is counted as an overflow.
+void ExpertDispatcher::BuildAccumSlots(const torch::Tensor& hidden_states,
+                                       int device) {
+  accum_slots_ = torch::Tensor();
+  accum_slot_active_.store(false, std::memory_order_release);
+  accum_slot_index_ = torch::Tensor();
+  accum_slot_count_ = 0;
+  accum_slot_guard_ = false;
+  auto fall_back = [&]() {
+    accum_atomic_dispatches_.fetch_add(1, std::memory_order_relaxed);
+  };
+  if (!det_accum_enabled_.load(std::memory_order_acquire) ||
+      !hidden_states.is_cuda() || hidden_states.dim() != 2 ||
+      hidden_states.size(0) == 0 || !router_mask_.defined() ||
+      !router_mask_.is_cuda() || router_mask_.dim() != 2 ||
+      router_mask_.size(1) != num_experts_ ||
+      router_mask_.size(0) != hidden_states.size(0) ||
+      router_mask_.device().index() != device) {
+    fall_back();
+    return;
+  }
+  const std::int64_t tokens = hidden_states.size(0);
+  const std::int64_t hidden = hidden_states.size(1);
+  const int hint = grouped_top_k_.load(std::memory_order_acquire);
+  const std::int64_t slots = hint <= 0
+                                 ? static_cast<std::int64_t>(num_experts_)
+                                 : std::min<std::int64_t>(hint, num_experts_);
+  const bool guard = slots < num_experts_;
+  const std::int64_t rows = guard ? slots + 1 : slots;
+  const std::int64_t bytes =
+      tokens * rows * hidden * static_cast<std::int64_t>(sizeof(float));
+  if (bytes > det_accum_budget_bytes_.load(std::memory_order_acquire)) {
+    fall_back();
+    return;
+  }
+  auto options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(CUDA_DEVICE(device));
+  // The slot buffer is not zero-filled here: accum_slots_prepare does that,
+  // together with the rank table and the per-token counts, in one launch.
+  torch::Tensor slots_buffer = torch::empty({tokens, rows, hidden}, options);
+  torch::Tensor slot_index =
+      torch::empty({tokens, num_experts_}, options.dtype(torch::kInt32));
+  torch::Tensor counter;
+  if (guard) {
+    // Counts tokens whose mask is wider than the hint, on the device (no host
+    // read here; get_routing_stats reads it).
+    if (accum_overflow_cached_device_ != device) {
+      auto& entry = accum_overflow_dev_[device];
+      if (!entry.defined()) {
+        entry = torch::zeros({1}, options.dtype(torch::kLong));
+      }
+      accum_overflow_cached_ = entry;
+      accum_overflow_cached_device_ = device;
+    }
+    counter = accum_overflow_cached_;
+  }
+  accum_slots_prepare(router_mask_, slots_buffer, slot_index, slots, counter,
+                      c10::cuda::getCurrentCUDAStream(device).stream());
+  accum_slots_ = std::move(slots_buffer);
+  accum_slot_active_.store(true, std::memory_order_release);
+  accum_slot_index_ = std::move(slot_index);
+  accum_slot_count_ = slots;
+  accum_slot_guard_ = guard;
+  accum_slot_dispatches_.fetch_add(1, std::memory_order_relaxed);
+  accum_slot_last_bytes_.store(bytes, std::memory_order_relaxed);
+  std::int64_t peak = accum_slot_peak_bytes_.load(std::memory_order_relaxed);
+  while (bytes > peak && !accum_slot_peak_bytes_.compare_exchange_weak(
+                             peak, bytes, std::memory_order_relaxed)) {
+  }
+}
+
+// Fixed-order reduction of the slots into the accumulator, on the caller
+// stream after it waited for every expert's completion event: one launch that
+// adds, per element, the dump row (zero unless a token overflowed) and then
+// the token's slots in ascending rank order, and overwrites the accumulator
+// (which slot mode allocates without a zero fill). The order is the rank order,
+// so the result does not depend on which exec stream finished first.
+void ExpertDispatcher::ReduceAccumSlots(int /*device*/,
+                                        cudaStream_t caller_stream) {
+  accum_slots_reduce(accum_slots_, accum_slot_count_, accum_slot_guard_,
+                     final_hidden_states_, caller_stream);
+}
+
+std::int64_t ExpertDispatcher::AccumOverflowCount() {
+  std::vector<torch::Tensor> counters;
+  {
+    std::lock_guard<std::mutex> lock(accum_mutex_);
+    for (auto& entry : accum_overflow_dev_) counters.push_back(entry.second);
+  }
+  std::int64_t total = 0;
+  for (auto& counter : counters) total += counter.item<std::int64_t>();
+  return total;
 }
 
 bool ExpertDispatcher::GroupedEligible(const ExpertNodePtr& expert_node,
@@ -2046,10 +2277,8 @@ bool ExpertDispatcher::GroupedEligible(const ExpertNodePtr& expert_node,
       !grouped_moe_decode_pro6000_supported(tokens, hidden, inter)) {
     return false;
   }
-  const int top_k = grouped_top_k_.load(std::memory_order_acquire);
-  const int64_t kcap = top_k > 0 ? std::min(top_k, num_experts_) : num_experts_;
-  // Activation workspace [tokens * kcap, inter] bf16.
-  return tokens * kcap * inter * 2 <= (int64_t(1) << 30);
+  // Every expert can occupy a row for each token, regardless of top-k.
+  return tokens * num_experts_ * inter * 2 <= (int64_t(1) << 30);
 }
 
 void ExpertDispatcher::FlushGroupedExperts() {
@@ -2161,9 +2390,19 @@ void ExpertDispatcher::GroupedExec(ExecArgs& args, int gpu_id,
       // Same straggler rule as OutputFunc.
       stale_group = IsStaleGeneration(generation);
       if (!stale_group) {
+        {
+          // Internal slot tensors are released before stream destruction.
+          const auto exec =
+              c10::cuda::getStreamFromExternal(stream, gpu_id).unwrap();
+          if (accum_slots_.defined()) {
+            accum_slots_.record_stream(exec);
+            accum_slot_index_.record_stream(exec);
+          }
+        }
         grouped_moe_decode_pro6000(hidden_states_, router_mask_, router_weight_,
                                    table, inter, kcap, final_hidden_states_,
-                                   false, stream);
+                                   false, stream, accum_slots_,
+                                   accum_slot_index_, accum_slot_count_);
 
         cudaEvent_t output_done = AcquireCompletionEvent(gpu_id);
         int event_fault =
@@ -2209,6 +2448,36 @@ void ExpertDispatcher::GroupedExec(ExecArgs& args, int gpu_id,
     grouped_experts_.fetch_add(n, std::memory_order_relaxed);
     for (std::int64_t j = 0; j < n; ++j) CompleteOne(generation);
   } catch (...) {
+    // The grouped kernel may already have been launched on `stream` before the
+    // failure (completion-event or retirement-callback launch). Drain the
+    // stream before releasing any lease or restoring IDLE, so the GPU work no
+    // longer references weights a lease release could let another admission
+    // evict and a retry cannot reuse nodes while the kernel is still reading.
+    cudaError_t sync_status = cudaStreamSynchronize(stream);
+    if (sync_status != cudaSuccess) {
+      // Stream drain failed: fall back to draining the whole device so no
+      // in-flight kernel can still read weights whose leases are released.
+      cudaSetDevice(gpu_id);
+      cudaError_t device_status = cudaDeviceSynchronize();
+      if (device_status != cudaSuccess) {
+        // Neither the stream nor the device can be drained. Releasing leases
+        // or restoring IDLE would let another admission evict weights the GPU
+        // may still be reading, so keep every lease and the node state held:
+        // quarantine retirement and reject retries until the dispatcher is
+        // recreated (SetInputs).
+        DLOG_ERROR(
+            "ExpertDispatcher::GroupedExec: cudaStreamSynchronize failed: ",
+            cudaGetErrorString(sync_status), "; cudaDeviceSynchronize failed: ",
+            cudaGetErrorString(device_status));
+        retirement_quarantined_.store(true, std::memory_order_release);
+        FailDispatch(generation, std::current_exception());
+        return;
+      }
+      DLOG_ERROR(
+          "ExpertDispatcher::GroupedExec: cudaStreamSynchronize failed: ",
+          cudaGetErrorString(sync_status),
+          "; drained with cudaDeviceSynchronize");
+    }
     for (ExecArgs& m : members) {
       if (m.transfer_event != nullptr) {
         kCudaEventPool->Release(m.transfer_event);
@@ -2314,6 +2583,8 @@ torch::Tensor ExpertDispatcher::WaitHiddenStates() {
   std::exception_ptr route_error;
   std::vector<CompletionEventRecord> events;
   {
+    // Wait for any writer that passed its stale check before FailDispatch.
+    std::lock_guard<std::mutex> writer_lock(accum_mutex_);
     std::lock_guard<std::mutex> state_lock(route_state_mutex_);
     route_error.swap(route_error_);
     auto it = completion_events_.begin();
@@ -2358,6 +2629,17 @@ torch::Tensor ExpertDispatcher::WaitHiddenStates() {
     FailDispatch(generation, error);
     std::rethrow_exception(error);
   }
+  if (!route_error && accum_slots_.defined()) {
+    // Fixed-order reduction on the caller stream, after the waits above (which
+    // order it after every expert's slot store). No host synchronisation.
+    try {
+      ReduceAccumSlots(device, caller_stream);
+    } catch (...) {
+      std::exception_ptr reduce_error = std::current_exception();
+      FailDispatch(generation, reduce_error);
+      std::rethrow_exception(reduce_error);
+    }
+  }
   num_enqueued_.store(0, std::memory_order_release);
   if (route_error) std::rethrow_exception(route_error);
   return final_hidden_states_;
@@ -2370,13 +2652,22 @@ void ExpertDispatcher::SetInputs(const torch::Tensor& hidden_states,
   TORCH_CHECK(!route_pending_.load(std::memory_order_acquire) &&
                   pending_.load(std::memory_order_acquire) == 0,
               "SetInputs: previous dispatch is still active");
-  current_generation_.store(
-      dispatch_generation_.fetch_add(1, std::memory_order_acq_rel) + 1,
-      std::memory_order_release);
-  failed_generation_.store(0, std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> lock(route_state_mutex_);
-    route_error_ = nullptr;
+  // A failed launch can leave GPU work without a completion event.
+  // Caller-owned tensors may outlive our private streams, so never attach
+  // those streams to their allocator records. Only on retry, wait for the
+  // last writer to finish submitting, then drain the previous accumulator
+  // device without holding accum_mutex_. The normal dispatch path stays
+  // asynchronous. Held exclusively across the drain and the replacement so no
+  // exec worker is still reading the old inputs (see input_lifetime_mutex_).
+  // Lock order: input_lifetime_mutex_ -> accum_mutex_ -> route_state_mutex_.
+  std::unique_lock<std::shared_mutex> input_lock(input_lifetime_mutex_);
+  TORCH_CHECK(!retirement_quarantined_.load(std::memory_order_acquire),
+              "SetInputs: an irrecoverable CUDA sync failure quarantined the "
+              "previous dispatch's leases; recreate the dispatcher");
+  if (failed_generation_.load(std::memory_order_acquire) != 0 &&
+      final_hidden_states_.defined()) {
+    c10::cuda::CUDAGuard previous(final_hidden_states_.device());
+    CUDA_CHECK(cudaDeviceSynchronize());
   }
   // Everything below belongs to the device that holds hidden_states: the
   // accumulator, the zero index and the input-ready event are created with that
@@ -2391,22 +2682,47 @@ void ExpertDispatcher::SetInputs(const torch::Tensor& hidden_states,
   c10::cuda::CUDAGuard device_guard(device);
   auto options =
       torch::TensorOptions().dtype(torch::kFloat32).device(CUDA_DEVICE(device));
-  hidden_states_ = hidden_states;
-  // router_mask_ / router_weight_ must be on the accumulator device: the
-  // weighting and index_add_ in OutputFunc mix them with the accumulator.
-  router_mask_ =
-      (router_mask.is_cuda() && router_mask.device().index() != device)
-          ? router_mask.to(CUDA_DEVICE(device))
-          : router_mask;
-  router_weight_ =
-      (router_weight.is_cuda() && router_weight.device().index() != device)
-          ? router_weight.to(CUDA_DEVICE(device))  // this can be float32
-          : router_weight;
-  final_hidden_states_ = torch::zeros_like(hidden_states, options);
   {
+    // FailDispatch clears pending_ without waiting for OutputFunc/GroupedExec
+    // writers of the failed generation to leave their accumulation section.
+    // Switch the generation and replace the slot/accumulator tensors under
+    // accum_mutex_ so a writer either finishes against the old generation's
+    // tensors (and records their streams) or sees the generation stale and
+    // drops its output; it can never write into the retry's tensors.
+    // Lock order: accum_mutex_ first, then route_state_mutex_ (same as
+    // OutputFunc and GroupedExec).
+    std::lock_guard<std::mutex> lock(accum_mutex_);
+    current_generation_.store(
+        dispatch_generation_.fetch_add(1, std::memory_order_acq_rel) + 1,
+        std::memory_order_release);
+    failed_generation_.store(0, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> state_lock(route_state_mutex_);
+      route_error_ = nullptr;
+    }
+    hidden_states_ = hidden_states;
+    // router_mask_ / router_weight_ must be on the accumulator device: the
+    // weighting and index_add_ in OutputFunc mix them with the accumulator.
+    router_mask_ =
+        (router_mask.is_cuda() && router_mask.device().index() != device)
+            ? router_mask.to(CUDA_DEVICE(device))
+            : router_mask;
+    router_weight_ =
+        (router_weight.is_cuda() && router_weight.device().index() != device)
+            ? router_weight.to(CUDA_DEVICE(device))  // this can be float32
+            : router_weight;
+    // Slot buffer + rank table (or none: atomic path), enqueued on the caller
+    // stream before the input-ready event below. Caller holds accum_mutex_.
+    BuildAccumSlots(hidden_states, device);
+    // Slot mode: WaitHiddenStates' reduction overwrites the accumulator, so it
+    // needs no zero fill; the atomic path accumulates into zeros.
+    // By shape, not empty_like: the reduction kernel needs a contiguous
+    // accumulator whatever strides hidden_states has.
+    final_hidden_states_ = accum_slots_.defined()
+                               ? torch::empty(hidden_states.sizes(), options)
+                               : torch::zeros_like(hidden_states, options);
     // Created on the caller stream before the input-ready event, which every
     // exec stream waits on before its first use.
-    std::lock_guard<std::mutex> lock(accum_mutex_);
     auto& zero_index = zero_index_[device];
     if (!zero_index.defined()) {
       zero_index = torch::zeros({1}, options.dtype(torch::kLong));
@@ -2663,8 +2979,11 @@ void CUDART_CB ExpertDispatcher::RouteReadyCallback(void* opaque) {
 void ExpertDispatcher::RouteFunc() noexcept {
   RouteArgs args;
   while (route_queue_.Pop(args)) {
-    if (failed_generation_.load(std::memory_order_acquire) == args.generation &&
-        args.generation != 0) {
+    // Held through the Enqueue handoff so every item's metadata snapshot sees
+    // this generation's hidden_states_; SetInputs takes the unique lock before
+    // replacing it.
+    std::shared_lock<std::shared_mutex> input_lock(input_lifetime_mutex_);
+    if (args.generation != 0 && IsStaleGeneration(args.generation)) {
       args.active_flags_host = torch::Tensor();
       args.router_mask_host = torch::Tensor();
       args.router_weight_host = torch::Tensor();
@@ -2788,6 +3107,7 @@ void ExpertDispatcher::SetDispatchFaultForTest(const std::string& stage) {
       {"completion_event", DispatchFaultPoint::COMPLETION_EVENT_RECORD},
       {"retirement_launch", DispatchFaultPoint::RETIREMENT_CALLBACK_LAUNCH},
       {"submission", DispatchFaultPoint::SUBMISSION},
+      {"retirement_query", DispatchFaultPoint::RETIREMENT_EVENT_QUERY},
   };
   auto it = faults.find(stage);
   TORCH_CHECK(it != faults.end(), "unknown dispatch fault stage: ", stage);
@@ -3032,6 +3352,10 @@ void ExpertDispatcher::FlushExpertDropTrace() noexcept {
 }
 
 std::map<std::string, std::int64_t> ExpertDispatcher::GetRoutingStats() const {
+  // Read the device-side overflow counters before taking route_state_mutex_
+  // (OutputFunc takes accum_mutex_ first, then route_state_mutex_).
+  const std::int64_t accum_overflow_count =
+      const_cast<ExpertDispatcher*>(this)->AccumOverflowCount();
   std::lock_guard<std::mutex> state_lock(route_state_mutex_);
   return {
       {"route_batches", route_batches_.load(std::memory_order_relaxed)},
@@ -3050,6 +3374,15 @@ std::map<std::string, std::int64_t> ExpertDispatcher::GetRoutingStats() const {
        pending_retirement_callbacks_.load(std::memory_order_acquire)},
       {"stale_exec_items_dropped",
        stale_exec_items_dropped_.load(std::memory_order_relaxed)},
+      {"accum_slot_dispatches",
+       accum_slot_dispatches_.load(std::memory_order_relaxed)},
+      {"accum_atomic_dispatches",
+       accum_atomic_dispatches_.load(std::memory_order_relaxed)},
+      {"accum_slot_last_bytes",
+       accum_slot_last_bytes_.load(std::memory_order_relaxed)},
+      {"accum_slot_peak_bytes",
+       accum_slot_peak_bytes_.load(std::memory_order_relaxed)},
+      {"accum_slot_overflow", accum_overflow_count},
       {"current_generation", static_cast<std::int64_t>(current_generation_.load(
                                  std::memory_order_acquire))},
       {"pending",
@@ -3057,6 +3390,8 @@ std::map<std::string, std::int64_t> ExpertDispatcher::GetRoutingStats() const {
       {"route_pending", route_pending_.load(std::memory_order_acquire) ? 1 : 0},
       {"grouped_batches", grouped_batches_.load(std::memory_order_relaxed)},
       {"grouped_experts", grouped_experts_.load(std::memory_order_relaxed)},
+      {"retirement_quarantined",
+       retirement_quarantined_.load(std::memory_order_acquire) ? 1 : 0},
   };
 }
 
@@ -3259,42 +3594,74 @@ void ExpertDispatcher::RetirementFunc() {
     std::size_t write_idx = 0;
     for (std::size_t i = 0; i < pending.size(); ++i) {
       ExpertRetireArgs& args = pending[i];
-      cudaError_t st = (args.retire_event != nullptr)
-                           ? cudaEventQuery(args.retire_event)
-                           : cudaSuccess;
+      cudaError_t st = cudaSuccess;
+      if (args.retire_event != nullptr) {
+        int query_fault =
+            static_cast<int>(DispatchFaultPoint::RETIREMENT_EVENT_QUERY);
+        if (dispatch_fault_for_test_.compare_exchange_strong(
+                query_fault, 0, std::memory_order_acq_rel)) {
+          st = cudaErrorUnknown;
+        } else {
+          st = cudaEventQuery(args.retire_event);
+        }
+      }
       if (st == cudaErrorNotReady) {
+        // No synchronization on the fast path: poll again on a later pass.
         if (write_idx != i) {
           pending[write_idx] = std::move(args);
         }
         ++write_idx;
         continue;
       }
-      if (args.retire_event != nullptr) {
+      bool drain_failed = false;
+      if (st != cudaSuccess) {
+        // The retire event errored, so the GPU work it guards may still be in
+        // flight and the event itself is not trustworthy. Never pool it for
+        // reuse; hand it to the destructor's device drain instead.
+        if (args.retire_event != nullptr) {
+          std::lock_guard<std::mutex> lock(route_state_mutex_);
+          destructor_fallback_events_.push_back(CompletionEventRecord{
+              args.retire_event, args.generation, args.gpu_id});
+          args.retire_event = nullptr;
+        }
+        // Drain the device that owns the work (not the caller's current one):
+        // if the drain proves the work complete, retirement may proceed
+        // normally; otherwise keep the node claimed and its leases held.
+        cudaError_t drain_status = cudaSetDevice(args.gpu_id);
+        if (drain_status == cudaSuccess) {
+          drain_status = cudaDeviceSynchronize();
+        }
+        if (drain_status != cudaSuccess) {
+          drain_failed = true;
+          retirement_quarantined_.store(true, std::memory_order_release);
+          DLOG_ERROR(
+              "ExpertDispatcher::RetirementFunc: retirement event query "
+              "failed: ",
+              cudaGetErrorString(st),
+              "; device drain failed: ", cudaGetErrorString(drain_status));
+          FailDispatch(
+              args.generation,
+              std::make_exception_ptr(std::runtime_error(
+                  std::string("expert retirement event query failed: ") +
+                  cudaGetErrorString(st) + "; device drain failed: " +
+                  cudaGetErrorString(drain_status))));
+        } else {
+          DLOG_ERROR(
+              "ExpertDispatcher::RetirementFunc: retirement event query "
+              "failed: ",
+              cudaGetErrorString(st), "; drained with cudaDeviceSynchronize");
+        }
+      } else if (args.retire_event != nullptr) {
         ReleaseCompletionEvent(args.retire_event, args.gpu_id);
         args.retire_event = nullptr;
       }
-      if (st != cudaSuccess) {
-        std::vector<FailureContext> contexts;
+      if (!drain_failed) {
         if (args.group_items.empty()) {
-          contexts.push_back(FailureContext{args.expert_node, args.gpu_id,
-                                            false, false, args.evict});
+          RetireOneExpert(args);
         } else {
-          contexts.reserve(args.group_items.size());
           for (const auto& item : args.group_items) {
-            contexts.push_back(FailureContext{item.expert_node, item.gpu_id,
-                                              false, false, item.evict});
+            RetireOneExpert(item);
           }
-        }
-        FailDispatch(args.generation,
-                     std::make_exception_ptr(std::runtime_error(
-                         std::string("expert retirement event query failed: ") +
-                         cudaGetErrorString(st))),
-                     contexts);
-      } else if (args.group_items.empty()) {
-        RetireOneExpert(args);
-      } else {
-        for (const auto& item : args.group_items) {
-          RetireOneExpert(item);
         }
       }
       if (pending_retirement_callbacks_.fetch_sub(

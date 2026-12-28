@@ -1363,12 +1363,51 @@ class MoE:
 
         from moe_infinity.engine.types import SamplingParams
 
+        # The native engine takes a flat token list: honour attention_mask by
+        # dropping masked-out tokens, and reject position_ids it cannot apply.
+        full_row_ids = [int(token) for token in input_ids[0].tolist()]
+        prompt_token_ids = list(full_row_ids)
+        attention_mask = kwargs.get("attention_mask")
+        if attention_mask is not None:
+            if tuple(attention_mask.shape) != tuple(input_ids.shape):
+                raise ValueError(
+                    f"attention_mask shape {tuple(attention_mask.shape)} != "
+                    f"input_ids shape {tuple(input_ids.shape)}"
+                )
+            binary = (attention_mask == 0) | (attention_mask == 1)
+            if not bool(torch.all(binary).item()):
+                raise ValueError("attention_mask must be 0/1 valued")
+            keep = [bool(value) for value in attention_mask[0].tolist()]
+            if not any(keep):
+                raise ValueError(
+                    "attention_mask masks out the entire prompt; at least "
+                    "one token must be attended"
+                )
+            prompt_token_ids = [
+                token for token, kept in zip(prompt_token_ids, keep) if kept
+            ]
+        position_ids = kwargs.get("position_ids")
+        if position_ids is not None:
+            if tuple(position_ids.shape) != tuple(input_ids.shape):
+                raise ValueError(
+                    f"position_ids shape {tuple(position_ids.shape)} != "
+                    f"input_ids shape {tuple(input_ids.shape)}"
+                )
+            _pos = position_ids[0].tolist()
+            if attention_mask is not None:
+                _pos = [p for p, k in zip(_pos, keep) if k]
+            if _pos != list(range(len(prompt_token_ids))):
+                raise ValueError(
+                    "position_ids is not supported on the native generation "
+                    "path; use the HuggingFace path (use_native_engine=False) "
+                    "or omit position_ids"
+                )
+
         self._resolve_spec_strategy(speculative_draft)
         self._configure_hook(input_ids)
         self._cached_past_key_values = None
         self.model.eval()
 
-        prompt_token_ids = [int(token) for token in input_ids[0].tolist()]
         if len(prompt_token_ids) > self.max_seq_length:
             raise ValueError(
                 f"prompt length {len(prompt_token_ids)} exceeds max_seq_length {self.max_seq_length}"
@@ -1391,7 +1430,9 @@ class MoE:
         finally:
             self._cached_past_key_values = None
 
-        output_ids = prompt_token_ids + result.output_token_ids
+        # Return the FULL input row (like DFlash and the HF path) so
+        # out[:, input_ids.shape[1]:] is the continuation.
+        output_ids = full_row_ids + list(result.output_token_ids)
         return torch.tensor(
             [output_ids],
             dtype=input_ids.dtype,

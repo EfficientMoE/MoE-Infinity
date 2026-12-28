@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -71,6 +72,13 @@ class ExpertDispatcher : public base::noncopyable {
     // Stamp the creating generation so late workers cannot underflow a failed
     // generation's pending count.
     std::uint64_t generation = 0;
+    // Input metadata stamped in Enqueue before the item enters the fetch queue
+    // (RouteFunc holds the input lifetime lock through Enqueue). Fetch workers
+    // use only these fields and never read hidden_states_, so an item picked up
+    // after a failed dispatch was retried still describes its own generation.
+    std::int64_t batch_size = 0;
+    torch::ScalarType out_dtype = torch::kFloat32;
+    torch::Device input_device = torch::Device(torch::kCPU);
     bool cache_slot_reserved = false;
     bool cache_key_inserted = false;
     // Set by Enqueue once this call owns the node's IDLE -> FETCHING claim.
@@ -137,6 +145,7 @@ class ExpertDispatcher : public base::noncopyable {
     COMPLETION_EVENT_RECORD = 6,
     RETIREMENT_CALLBACK_LAUNCH = 7,
     SUBMISSION = 8,
+    RETIREMENT_EVENT_QUERY = 9,
   };
 
   typedef struct {
@@ -201,14 +210,6 @@ class ExpertDispatcher : public base::noncopyable {
     }
     FlushExpertDropTrace();
     main_thread_stop_flag_.store(true, std::memory_order_release);
-    for (auto& expert_list : experts_) {
-      for (auto& expert_node : expert_list) {
-        if (expert_node && expert_node->node) {
-          expert_node->node->exec_state.store(NodeExecState::IDLE,
-                                              std::memory_order_release);
-        }
-      }
-    }
     for (int i = 0; i < static_cast<int>(input_queue_.size()); ++i) {
       input_queue_[i].Close();
     }
@@ -232,9 +233,27 @@ class ExpertDispatcher : public base::noncopyable {
     // Destructor-only synchronization: drain every device so no in-flight
     // kernel, stream callback, or completion event still references the
     // modules, streams, or events destroyed below.
-    for (int device = 0; device < kNumDevices(); ++device) {
-      cudaSetDevice(device);
-      cudaDeviceSynchronize();
+    // One fetch stream was created per device. A fresh CUDA enumeration
+    // can fail after a device error, even when workers used those devices.
+    const int device_count = static_cast<int>(fetch_streams_.size());
+    bool drained = device_count > 0;
+    for (int device = 0; device < device_count; ++device) {
+      if (cudaSetDevice(device) != cudaSuccess ||
+          cudaDeviceSynchronize() != cudaSuccess) {
+        drained = false;
+      }
+    }
+    // Eviction may claim IDLE nodes immediately. Keep quarantined nodes
+    // claimed unless every worker has stopped and every device has drained.
+    if (drained) {
+      for (auto& expert_list : experts_) {
+        for (auto& expert_node : expert_list) {
+          if (expert_node && expert_node->node) {
+            expert_node->node->exec_state.store(NodeExecState::IDLE,
+                                                std::memory_order_release);
+          }
+        }
+      }
     }
     for (auto& record : completion_events_) {
       if (record.event != nullptr) {
@@ -252,9 +271,13 @@ class ExpertDispatcher : public base::noncopyable {
         completion_events_retired_.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    // The slot buffer was record_stream'ed on the exec streams: free it while
+    // they still exist (freeing records an event on each such stream).
+    accum_slots_ = torch::Tensor();
+    accum_slot_index_ = torch::Tensor();
     // Destroy every stream/event/module with its own device current (the
     // drain loop above leaves the last device current). Objects were created
-    // under cudaSetDevice(i % kNumDevices()) in the constructor, or, for the
+    // under cudaSetDevice(i % device_count) in the constructor, or, for the
     // pools, under the device they are keyed by.
     for (auto& completion_pool : completion_event_pool_) {
       cudaSetDevice(completion_pool.first);
@@ -263,7 +286,7 @@ class ExpertDispatcher : public base::noncopyable {
       }
     }
     for (std::size_t i = 0; i < exec_streams_.size(); ++i) {
-      cudaSetDevice(static_cast<int>(i) % kNumDevices());
+      if (device_count > 0) cudaSetDevice(static_cast<int>(i) % device_count);
       cudaStreamDestroy(exec_streams_[i]);
     }
     for (std::size_t i = 0; i < fetch_streams_.size(); ++i) {
@@ -271,7 +294,7 @@ class ExpertDispatcher : public base::noncopyable {
       cudaStreamDestroy(fetch_streams_[i]);
     }
     for (std::size_t i = 0; i < exec_done_events_.size(); ++i) {
-      cudaSetDevice(static_cast<int>(i) % kNumDevices());
+      if (device_count > 0) cudaSetDevice(static_cast<int>(i) % device_count);
       cudaEventDestroy(exec_done_events_[i]);
     }
     for (std::size_t d = 0; d < input_ready_events_.size(); ++d) {
@@ -280,7 +303,7 @@ class ExpertDispatcher : public base::noncopyable {
       cudaEventDestroy(input_ready_events_[d]);
     }
     for (std::size_t i = 0; i < modules_.size(); ++i) {
-      cudaSetDevice(static_cast<int>(i) % kNumDevices());
+      if (device_count > 0) cudaSetDevice(static_cast<int>(i) % device_count);
       delete modules_[i];
     }
     cudaSetDevice(dtor_previous_device);
@@ -388,6 +411,16 @@ class ExpertDispatcher : public base::noncopyable {
   // (0 = SiLU, 1 = clamped SiLU, 2 = SwiGLU-OAI, < 0 = unknown); the grouped
   // kernels implement SiLU only, so any other kind keeps per-expert execution.
   void SetGroupedDecode(bool enabled, int top_k, int activation_kind = 0);
+  // Order-deterministic accumulation. When enabled and a dispatch's slot buffer
+  // (tokens x R x hidden fp32 bytes) fits `budget_bytes`, every expert stores
+  // its weighted output into its own (token, rank) slot instead of atomically
+  // adding into the shared accumulator, and WaitHiddenStates reduces the slots
+  // in a fixed order. MOE_DETERMINISTIC_ACCUM=0 disables it at construction,
+  // MOE_DETERMINISTIC_ACCUM_BYTES sets the budget (default 256 MiB);
+  // budget_bytes < 0 keeps the current budget. The grouped decode kernel
+  // stores into the same slots (its own rank is replaced by the rank table
+  // below), so grouped and per-expert items of one layer mix freely.
+  void SetDeterministicAccum(bool enabled, std::int64_t budget_bytes = -1);
   void SetDispatchFaultForTest(const std::string& stage);
   // Test hook: closes retirement_queue_ early (normally only the destructor
   // does), to exercise a retirement push that finds the queue closed.
@@ -533,6 +566,14 @@ class ExpertDispatcher : public base::noncopyable {
 
   std::mutex output_mutex_;
   std::mutex accum_mutex_;
+  // Guards the lifetime of hidden_states_/router_mask_/router_weight_ and the
+  // input-ready event against SetInputs replacing or re-recording them while
+  // an exec worker has passed its stale-generation check but has not yet read
+  // them. GPUExecFunc holds a shared_lock for the whole queued item; SetInputs
+  // holds unique_lock from before its failed-generation drain through the
+  // replacement (and event record). Lock order: input_lifetime_mutex_ ->
+  // accum_mutex_ -> route_state_mutex_.
+  std::shared_mutex input_lifetime_mutex_;
 
   void SyncExecStreamsWithCurrent();
 
@@ -625,6 +666,10 @@ class ExpertDispatcher : public base::noncopyable {
   std::exception_ptr route_error_;
   std::atomic<std::uint64_t> current_generation_{0};
   std::atomic<std::uint64_t> failed_generation_{0};
+  // Set when a failed grouped dispatch could not be drained by either
+  // cudaStreamSynchronize or cudaDeviceSynchronize: leases stay held and
+  // SetInputs refuses further retries until the dispatcher is recreated.
+  std::atomic<bool> retirement_quarantined_{false};
   std::atomic<int> dispatch_fault_for_test_{0};
   std::vector<int> last_active_experts_;
   std::vector<int> last_routed_experts_;
@@ -689,6 +734,46 @@ class ExpertDispatcher : public base::noncopyable {
   std::atomic<std::int64_t> completion_events_outstanding_{0};
   std::atomic<std::int64_t> stale_failures_quarantined_{0};
   std::atomic<std::int64_t> stale_exec_items_dropped_{0};
+
+  // Deterministic accumulation (see SetDeterministicAccum). The slot state is
+  // rebuilt by every SetInputs and only valid for that generation; a failed
+  // dispatch leaves nothing the next one can read because the next SetInputs
+  // replaces (zero-fills) it. SetInputs holds accum_mutex_ while it switches
+  // the generation and replaces accum_slots_/accum_slot_index_/
+  // final_hidden_states_, so it is serialized with OutputFunc/GroupedExec
+  // writers (which hold accum_mutex_ before touching them; lock order is
+  // accum_mutex_ -> route_state_mutex_).
+  std::atomic<bool> det_accum_enabled_{true};
+  std::atomic<std::int64_t> det_accum_budget_bytes_{256LL << 20};
+  // [T, rows, H] fp32 on the accumulator device. rows == R, or R + 1 when R is
+  // bounded by the top_k hint (R < num_experts): the extra row is a dump for
+  // ranks >= R, whose contributions are added atomically instead (a token with
+  // more active experts than the hint; correct, not deterministic).
+  torch::Tensor accum_slots_;
+  // Mirrors accum_slots_.defined() for readers that do not hold accum_mutex_
+  // (OutputFunc decides before its lock whether to convert the expert output
+  // to float32 itself; the locked section re-checks accum_slots_ and converts
+  // when the hint was stale, so a wrong value costs at most one conversion).
+  std::atomic<bool> accum_slot_active_{false};
+  // int32 [T, E]: min(rank of expert e among token t's active experts, R)
+  torch::Tensor accum_slot_index_;
+  std::int64_t accum_slot_count_ = 0;  // R of the current dispatch
+  bool accum_slot_guard_ = false;      // R < num_experts: rank >= R possible
+  // Per accumulator device: number of dispatches whose rank table exceeded R
+  // (device-side counter, read only by get_routing_stats).
+  std::unordered_map<int, torch::Tensor> accum_overflow_dev_;
+  // The caller thread's cached handle to its device's counter (no lock per
+  // dispatch).
+  torch::Tensor accum_overflow_cached_;
+  int accum_overflow_cached_device_ = -1;
+  std::int64_t AccumOverflowCount();
+  std::atomic<std::int64_t> accum_slot_dispatches_{0};
+  std::atomic<std::int64_t> accum_atomic_dispatches_{0};
+  std::atomic<std::int64_t> accum_slot_last_bytes_{0};
+  std::atomic<std::int64_t> accum_slot_peak_bytes_{0};
+  // Caller holds accum_mutex_.
+  void BuildAccumSlots(const torch::Tensor& hidden_states, int device);
+  void ReduceAccumSlots(int device, cudaStream_t caller_stream);
 };
 
 struct GroupedExecBatch {

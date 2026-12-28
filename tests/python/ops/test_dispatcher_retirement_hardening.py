@@ -47,7 +47,12 @@ def _setup(num_threads=4):
     torch.cuda.set_device(0)
     gen = torch.Generator().manual_seed(3)
     engine, dispatcher, experts = grouped._make_dispatcher(
-        Path(tempfile.mkdtemp()), NUM_EXPERTS, HIDDEN, INTER, gen, num_threads
+        Path(tempfile.mkdtemp()),
+        NUM_EXPERTS,
+        HIDDEN,
+        INTER,
+        gen,
+        num_threads=num_threads,
     )
     # The dispatcher uses globals owned by the engine: the caller keeps it.
     return torch, grouped, gen, engine, dispatcher, experts
@@ -269,6 +274,132 @@ def _scenario_failed_dispatch_drops_stale_items_then_destructs():
     _finish(before_teardown)
 
 
+def _wait_retirement_idle(dispatcher, timeout=10):
+    deadline = time.time() + timeout
+    stats = dispatcher.get_routing_stats()
+    while time.time() < deadline and stats["pending_retirement_callbacks"] != 0:
+        time.sleep(0.01)
+        stats = dispatcher.get_routing_stats()
+    return stats
+
+
+def _scenario_retirement_query_failure_drained(grouped_decode):
+    """Retirement event query fails, but draining its device proves the GPU
+    work complete: the node retires normally (IDLE published, leases released,
+    no dispatch error) and a redispatch succeeds."""
+    torch, grouped, gen, engine, dispatcher, experts = _setup()
+    dispatcher.set_grouped_decode(grouped_decode, 4)
+    x = torch.randn(1, HIDDEN, generator=gen).bfloat16().cuda()
+    mask = _mask(torch, [0, 1, 2, 3])
+    weights = mask.float() * 0.5
+    grouped._dispatch(dispatcher, x, mask, weights, native=True)
+    _wait_retirement_idle(dispatcher)  # no prior retirement consumes the fault
+    dispatcher._set_dispatch_fault_for_test("retirement_query")
+    result = {}
+    try:
+        out = grouped._dispatch(dispatcher, x, mask, weights, native=True)
+        result["first_raised"] = None
+    except RuntimeError as exc:
+        out = None
+        result["first_raised"] = str(exc)
+    stats = _wait_retirement_idle(dispatcher)
+    result["retirement_quarantined"] = stats["retirement_quarantined"]
+    result["pending_after_first"] = stats["pending"]
+    try:
+        out2 = grouped._dispatch(dispatcher, x, mask, weights, native=True)
+        result["second_raised"] = None
+    except RuntimeError as exc:
+        out2 = None
+        result["second_raised"] = str(exc)
+    stats = _wait_retirement_idle(dispatcher)
+    result["pending"] = stats["pending"]
+    result["pending_retirement_callbacks"] = stats[
+        "pending_retirement_callbacks"
+    ]
+    result["states"] = [
+        dispatcher._expert_exec_state_for_test(0, e) for e in range(4)
+    ]
+    ref = grouped._per_expert_reference(x, mask, weights, experts)
+    for name, value in (("first_err", out), ("second_err", out2)):
+        if value is None:
+            result[name] = None
+        else:
+            result[name] = float(
+                (value - ref).abs().max() / ref.abs().max().clamp_min(1e-6)
+            )
+    _finish(result)
+
+
+def _sources():
+    cpp = (REPO_ROOT / "core/parallel/expert_dispatcher.cpp").read_text()
+    hdr = (REPO_ROOT / "core/parallel/expert_dispatcher.h").read_text()
+    return cpp, hdr
+
+
+def test_enqueue_cas_recheck_retries_without_faking_idle_or_pending():
+    """The only way past a failed CAS must be a real retirement: the recheck
+    retries the claim when the node was already published IDLE, and the loop
+    never fabricates IDLE or decrements the pending-retirement count."""
+    cpp, hdr = _sources()
+    assert "ENQUEUE_CAS_RETIRE_RACE" not in cpp + hdr
+    assert "enqueue_cas_retire_race" not in cpp + hdr
+    start = cpp.index("void ExpertDispatcher::Enqueue(CallArgs& args)")
+    loop = cpp[start : cpp.index("args.claimed = true;", start)]
+    # No simulated retirement: no IDLE store and no pending-count mutation.
+    assert "exec_state.store(" not in loop
+    assert "pending_retirement_callbacks_.fetch" not in loop
+    assert "compare_exchange_weak" not in loop
+    # Recheck of the node state after the pending-count check, before FATAL.
+    recheck = (
+        "pending_retirement_callbacks_.load(std::memory_order_acquire) == 0"
+    )
+    state_reread = (
+        "expert_node->node->exec_state.load(std::memory_order_acquire)"
+    )
+    assert recheck in loop
+    assert state_reread in loop
+    assert "expected = NodeExecState::IDLE;" in loop
+    assert "continue;" in loop
+    assert loop.index(recheck) < loop.index("DLOG_FATAL(")
+    assert loop.index(state_reread) < loop.index("DLOG_FATAL(")
+    # The deadline failure still throws after the bounded retry loop.
+    assert "stuck in exec_state" in loop
+    assert "cas_deadline" in loop
+
+
+def test_failure_release_path_releases_leases_once_after_drain():
+    """Single-expert OutputFunc(false) must drain the exec stream before the
+    node is returned to IDLE and release each lease exactly once via
+    GPUExecFunc's release_item(), which also zeroes the ids it released."""
+    cpp, _ = _sources()
+    rel_start = cpp.index("const auto release_item = [&]() noexcept {")
+    release_item = cpp[rel_start : cpp.index("try {", rel_start)]
+    assert release_item.count("ReleaseLease(args.execution_lease_id)") == 1
+    assert release_item.count("ReleaseLease(args.residency_lease)") == 1
+    assert "args.execution_lease_id = 0;" in release_item
+    assert "args.residency_lease = 0;" in release_item
+
+    out_start = cpp.index("bool ExpertDispatcher::OutputFunc(")
+    output_func = cpp[out_start : cpp.index("namespace {", out_start)]
+    catch_at = output_func.index("  } catch (...) {")
+    catch_tail = output_func[catch_at:]
+    # Drain strictly before FailDispatch publishes IDLE / restores the node.
+    assert "cudaStreamSynchronize(exec_stream)" in catch_tail
+    assert catch_tail.index("cudaStreamSynchronize(exec_stream)") < (
+        catch_tail.index("FailDispatch(")
+    )
+    assert "return false;" in catch_tail
+    # Leases are released only by the caller, never inside OutputFunc.
+    assert "ReleaseLease" not in output_func
+
+    ok_at = cpp.index("const bool output_ok =")
+    caller = cpp[ok_at : cpp.index("} catch (...) {", ok_at)]
+    assert "if (!output_ok)" in caller
+    assert caller.count("release_item();") == 1
+    assert caller.index("if (!output_ok)") < caller.index("release_item();")
+    assert caller.index("release_item();") < caller.index("continue;")
+
+
 SCENARIOS = {
     "deadline_slow_live": _scenario_deadline_slow_live,
     "failed_dispatch_drops_stale_then_destructs": (
@@ -277,6 +408,12 @@ SCENARIOS = {
     "cas_deadline": _scenario_cas_deadline,
     "closed_retirement_per_expert": lambda: _scenario_closed_retirement(False),
     "closed_retirement_grouped": lambda: _scenario_closed_retirement(True),
+    "retirement_query_per_expert": lambda: _scenario_retirement_query_failure_drained(
+        False
+    ),
+    "retirement_query_grouped": lambda: _scenario_retirement_query_failure_drained(
+        True
+    ),
 }
 
 
@@ -345,6 +482,23 @@ def test_deadline_failure_does_not_publish_idle_on_a_node_with_a_pending_retire(
     assert result["retire_pending_after"] == 0, result
     assert result["recovered_err"] < 0.05, result
     assert result["state_final"] == 0, result
+
+
+@requires_cuda
+@pytest.mark.parametrize("variant", ["per_expert", "grouped"])
+def test_retirement_query_error_with_successful_drain_retires_and_redispatches(
+    variant,
+):
+    result = _run(f"retirement_query_{variant}")
+    assert result["first_raised"] is None, result
+    assert result["retirement_quarantined"] == 0, result
+    assert result["pending_after_first"] == 0, result
+    assert result["second_raised"] is None, result
+    assert result["pending"] == 0, result
+    assert result["pending_retirement_callbacks"] == 0, result
+    assert result["states"] == [0, 0, 0, 0], result
+    assert result["first_err"] < 0.05, result
+    assert result["second_err"] < 0.05, result
 
 
 @requires_cuda
