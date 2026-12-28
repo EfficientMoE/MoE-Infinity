@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import math
+import numbers
 from dataclasses import dataclass
 from fractions import Fraction
 from types import MappingProxyType
@@ -87,6 +89,28 @@ def _quality_rank(fmt: ExpertFormat) -> int:
     return _QUALITY_RANK[fmt]
 
 
+def _observation_fraction(value: object) -> Fraction:
+    if isinstance(value, Fraction):
+        fraction = value
+    elif isinstance(value, bool):
+        raise TypeError("hotness observation must be a number, not bool")
+    elif isinstance(value, numbers.Integral):
+        fraction = Fraction(int(value))
+    elif isinstance(value, numbers.Real):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("hotness observation must be finite")
+        fraction = Fraction(str(number))
+    else:
+        raise TypeError(
+            "hotness observation must be a real number, "
+            f"got {type(value).__name__}"
+        )
+    if fraction < 0:
+        raise ValueError("hotness observation must be nonnegative")
+    return fraction
+
+
 def _sorted_formats_by_size(
     formats: Mapping[ExpertFormat, int],
 ) -> List[Tuple[ExpertFormat, int]]:
@@ -131,20 +155,21 @@ class AdaptivePrecisionPolicy:
     ) -> list[tuple[int, int, str, int]]:
         return plan.as_native_targets(self.generations)
 
-    def observe(self, counts: Mapping[ExpertKey, int], tokens: int) -> None:
+    def observe(self, counts: Mapping[ExpertKey, object], tokens: int) -> None:
         divisor = max(int(tokens), 1)
-        self.observed_tokens += divisor
         decayed: Dict[ExpertKey, Fraction] = {
             key: value * (1 - self.decay) for key, value in self.hotness.items()
         }
         for key, count in counts.items():
-            sample = self.decay * Fraction(int(count), divisor)
+            sample = self.decay * _observation_fraction(count) / divisor
             decayed[key] = (
                 decayed.get(
                     key, self.hotness.get(key, Fraction(0)) * (1 - self.decay)
                 )
                 + sample
             )
+        # State changes only after every observation has validated.
+        self.observed_tokens += divisor
         self.hotness = decayed
         self.epoch += 1
 

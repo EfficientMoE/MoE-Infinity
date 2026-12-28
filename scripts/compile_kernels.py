@@ -182,18 +182,18 @@ _SPEC_OVERRIDES: dict[tuple[str, str], KernelSpec] = {
         ),
     ),
     (
-        "moe_infinity.kernel.mxfp4_gemm",
+        "moe_infinity.kernel.mxfp4_gemm_generic",
         "_fp4_lookup",
     ): KernelSpec(signature={"idx": "i32"}, constants={}),
     (
-        "moe_infinity.kernel.mxfp4_gemm",
+        "moe_infinity.kernel.mxfp4_gemm_generic",
         "_ldexp",
     ): KernelSpec(
         signature={"mantissa": "fp32", "exponent": "i32"},
         constants={},
     ),
     (
-        "moe_infinity.kernel.mxfp4_gemm",
+        "moe_infinity.kernel.mxfp4_gemm_generic",
         "_fused_mxfp4_gemm_kernel",
     ): KernelSpec(
         signature={
@@ -205,6 +205,7 @@ _SPEC_OVERRIDES: dict[tuple[str, str], KernelSpec] = {
             "M": "i32",
             "N": "i32",
             "K": "i32",
+            "M_BUCKET": "i32",
             "stride_lhs_m": "i32",
             "stride_lhs_k": "i32",
             "stride_rhs_n": "i32",
