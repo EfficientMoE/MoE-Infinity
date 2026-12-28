@@ -280,25 +280,42 @@ def compute_eval_metrics(
         raise ValueError("logits and input_ids must be batched 3D and 2D")
     if logits.shape[:2] != input_ids.shape or input_ids.shape[1] < 2:
         raise ValueError("logits and input_ids sequence shapes disagree")
+    if not torch.isfinite(logits).all():
+        raise ValueError("logits must be finite for NLL evaluation")
     predictions = next_token_predictions(logits)
     reference = bf16_predictions.to(predictions.device)
     if reference.shape != predictions.shape:
         raise ValueError("BF16 predictions shape disagrees with logits")
     next_logits = logits[:, :-1, :].float()
     targets = input_ids[:, 1:]
+    if int(targets.min()) < 0 or int(targets.max()) >= logits.shape[-1]:
+        raise ValueError("target token ids must lie within the vocabulary")
     nll_tensor = F.cross_entropy(
         next_logits.reshape(-1, next_logits.shape[-1]),
         targets.reshape(-1),
         reduction="mean",
     )
     nll = float(nll_tensor.item())
-    agreement = float(
-        (predictions == reference).to(torch.float32).mean().item()
-    )
+    if not math.isfinite(nll):
+        raise ValueError("nonfinite NLL in evaluation")
+    # Derive agreement from an integer match count so a perfect match is
+    # exactly 1.0 instead of a device-dependent floating-point mean.
+    matches = predictions == reference
+    total = int(matches.numel())
+    if total <= 0:
+        raise ValueError("no next-token predictions to compare")
+    matched = int(matches.sum().item())
+    agreement = matched / total
+    try:
+        perplexity = float(math.exp(nll))
+    except OverflowError as exc:
+        raise ValueError("perplexity overflow in evaluation") from exc
+    if not math.isfinite(perplexity):
+        raise ValueError("nonfinite perplexity in evaluation")
     return EvalMetrics(
         next_token_agreement_vs_bf16=agreement,
         nll=nll,
-        perplexity=float(math.exp(nll)),
+        perplexity=perplexity,
         evaluated_next_tokens=int(targets.numel()),
     )
 
