@@ -659,6 +659,32 @@ results and a gate summary are written as JSON
 (`bench_store_parity.json`, `bench_store_parity_summary.json`) next to the
 stores.
 
+## Offline all-layer OLMoE quality diagnostic (#234)
+
+`benchmarks/adaptive_precision/bench_model_quality.py` is an offline,
+full-model checkpoint check for one local BF16 OLMoE
+checkpoint. It calibrates every MoE layer and compares BF16, static FP8,
+count policy, and router-mass policy with equal per-layer budgets for the two policies. Metrics
+are diagnostic only. The output makes no release, serving, or production
+policy claims.
+
+`benchmarks/adaptive_precision/eval_passages.txt` holds 20 held-out passages.
+This command evaluates all 20 passages and generates 12 greedy decode tokens
+from the first 16 tokens of each passage. Run it from the repository root.
+
+```bash
+python -m benchmarks.adaptive_precision.bench_model_quality \
+    --checkpoint /path/to/local/OLMoE-checkpoint \
+    --eval-file benchmarks/adaptive_precision/eval_passages.txt \
+    --decode-tokens 12 \
+    --output /tmp/model-quality-234.json
+```
+
+Next-token agreement vs BF16 is derived from an integer match count divided
+by the number of evaluated tokens in Python, so BF16 self-agreement is exactly
+`1.0`. Nonfinite logits or NLL fail the run, and JSON serialization refuses
+`NaN` and `Infinity`. Raw passage text is never written to the JSON.
+
 ## Offline expert-cache simulator
 
 `benchmarks/cache_simulator/` replays recorded expert-activation traces through
