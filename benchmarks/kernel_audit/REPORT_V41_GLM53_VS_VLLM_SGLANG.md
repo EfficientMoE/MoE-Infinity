@@ -1,8 +1,6 @@
 # Kernel quality: DeepSeek-V4.1-Flash and GLM-5.3-Flash vs vLLM and SGLang
 
-Date: 2026-11-09. This is a source comparison, not a new timing run.
-
-MoE-Infinity numbers below are the 2026-11-01 measurements on one RTX PRO 6000 Blackwell Max-Q (sm_120, 188 SMs, 300 W) in [REPORT.md](REPORT.md). Nothing here was re-timed. vLLM and SGLang are upstream `main` as fetched the same day:
+The source comparison dates to 2026-11-09. The percentages in [REPORT.md](REPORT.md) come from the 2026-11-01 audit on one RTX PRO 6000 Blackwell Max-Q (sm_120, 188 SMs, 300 W). Separate runs on 2026-11-11 supplied the timing tables below. The MoE-Infinity columns measure legacy dequant paths (`fp8_prod`, `v4_fp4_prod`) unless explicitly marked as grouped. The source comparison used these upstream revisions.
 
 - vLLM `e19e540a9e5f`
 - SGLang `e60f7e909bfb`
@@ -15,9 +13,20 @@ The comparison is module by module, on six axes from the existing audit: native 
 
 ## Verdict
 
-On both models the gap is the same shape. MoE-Infinity still dequantises the checkpoint into BF16 and then runs a per-expert GEMM. vLLM and SGLang keep the checkpoint precision inside a grouped MoE kernel, and they have real sparse-attention, indexer, compressor, mHC, and speculative-decoding kernels. On sm_120 those stacks do **not** get the sm_100 mega-kernels (`tcgen05`, FlashMLA mega-attention, TRT-LLM MoE). They fall through to the next grouped kernel that the device gate allows. That fallback is still a different class of implementation from a per-expert dequant.
+The 2026-11-09 comparison covered MoE-Infinity paths that dequantised expert weights to BF16 before per-expert GEMMs. vLLM and SGLang used grouped kernels at checkpoint precision. On sm_120 their device checks exclude sm_100-specific implementations such as the TRT-LLM MoE mega-kernel. The tables identify which paths remain available.
 
-Measured on this GPU, the MoE-Infinity production expert layer sits at **6–7 % of DRAM** for DeepSeek-V4.1-Flash (`v4_fp4_prod`) and **12–13 %** for GLM-5.3-Flash (`fp8_prod`) at decode batch 1 through 256 ([REPORT.md](REPORT.md) §3.1). The same shapes on a BF16 grouped GEMM are memory-saturated. No vLLM or SGLang timing is claimed here.
+In the 2026-11-01 audit, the MoE-Infinity production expert layer sits at **6–7 % of DRAM** for DeepSeek-V4.1-Flash (`v4_fp4_prod`) and **12–13 %** for GLM-5.3-Flash (`fp8_prod`) at decode batch 1 through 256 ([REPORT.md](REPORT.md) §3.1). Those are the legacy dequant paths, not native SM120 kernels. The same shapes on a BF16 grouped GEMM are memory-saturated. No vLLM or SGLang timing is claimed in that source comparison.
+
+---
+
+## Runtime dispatch as of `9abab2c5`
+
+The module tables below describe the 2026-11-09 snapshot. Two additional hardware checks matter when interpreting those results on sm_120.
+
+- `core/parallel/expert_module.cpp`: `MoEMLP::DequantFp8Params` calls `TryBindFp8Sm120Pro6000`. On SM120 + RTX PRO 6000, when the module is allowed native FP8, `MOE_FP8_NATIVE` is not `0`, and the three FP8 weights/scales and block-128 shape checks pass, it binds `fused_fp8_moe_ffn_sm120_pro6000_into` and skips the BF16 dequant. Execution still takes one call per expert.
+- `moe_infinity/runtime/engine_ops.py` registers the V4 grouped hardware check when `_v4_fp4` imports and the installed moe-store exposes the hook. A compatible moe-store can call `v4_moe_forward_sm120_pro6000` once per layer on a supported RTX PRO 6000. With the extension present but the grouped hook missing or the device unsupported, the per-expert `v4_expert_forward` path remains available. If the extension fails to import, registration logs a warning and attempts to use Path B FP4 kernels raise an error.
+
+The GLM dispatcher still lacks grouped FP8 execution (#357). The tables include separate timings for the grouped V4 kernel. They provide no measurements of native per-expert GLM FP8 or of runtime dispatch overhead.
 
 ---
 
@@ -84,35 +93,40 @@ The 99 KB shared-memory cap shows up in three places that are already in the sou
 
 ## Measured layer time, 2026-11-11
 
-One expert layer. MoE-Infinity and the GLM columns ran on GPU 5, the same Max-Q part as [REPORT.md](REPORT.md). Synthetic weights, cold experts, 10 CUDA-event iterations. MoE-Infinity is the production dequant path (`fp8_prod`, `v4_fp4_prod`). The GLM vLLM 0.30.0 and SGLang 0.5.23 cells are their grouped FP8-block-128 Triton kernels (E=288, H=4096, I=2048, top-8). Neither had a tuned config for this GPU name, so those cells are the default tile. Script: `benchmarks/kernel_audit/bench_external_grouped_moe.py`. The V4.1 vLLM and SGLang cells are the MXFP4 kernels described under the table.
+One expert layer on GPU 5 (RTX PRO 6000 Blackwell Max-Q, sm_120, 188 SMs, 300 W), the same Max-Q part as [REPORT.md](REPORT.md). Synthetic weights. The MoE-Infinity cells are the legacy dequant paths (`fp8_prod`, `v4_fp4_prod`), not the current-main native SM120 gates. The GLM vLLM 0.30.0 and SGLang 0.5.23 cells are their external grouped FP8-block-128 Triton kernels (E=288, H=4096, I=2048, top-8), measured by [bench_external_grouped_moe.py](bench_external_grouped_moe.py): synthetic weights, all 288 experts allocated, 10 CUDA-event iterations after 3 warmups, default tile (no tuned config for this GPU name). Raw JSON: [sglang_grouped_moe.json](results/framework_bench/sglang_grouped_moe.json) and [vllm_grouped_moe.json](results/framework_bench/vllm_grouped_moe.json). The V4.1 vLLM and SGLang cells are the MXFP4 kernels described below the table (measured on GPU 4). Timing is kernel/device time on sm_120 Max-Q parts, not serving time and not sm_100/sm_103.
 
-| Model | Point | Experts launched | MoE-Infinity | vLLM | SGLang |
+| Model | Point | Experts (MoE-Infinity active / external) | MoE-Infinity legacy | vLLM | SGLang |
 |---|---|---:|---:|---:|---:|
-| GLM-5.3-Flash | b1 | 8 | 0.89 ms | 0.22 ms | 0.23 ms |
-| GLM-5.3-Flash | b64 | 241 | 26.2 ms | 4.54 ms | 4.57 ms |
-| GLM-5.3-Flash | 1K | 288 | 32.3 ms | 4.77 ms | 4.72 ms |
-| GLM-5.3-Flash | 12K | 288 | 52.6 ms | 19.2 ms | 17.6 ms |
-| DeepSeek-V4.1-Flash | b1 | 6 | 1.06 ms | 1.39 ms | 0.25 ms |
-| DeepSeek-V4.1-Flash | b64 | 244 | 43.4 ms | 1.43 ms | 6.92 ms |
-| DeepSeek-V4.1-Flash | 1K | 384 | 68.3 ms | 2.19 ms | 8.05 ms |
-| DeepSeek-V4.1-Flash | 12K | 384 | 82.6 ms | 11.2 ms | 19.0 ms |
+| GLM-5.3-Flash | b1 | 8 / 8 | 0.89 ms | 0.22 ms | 0.23 ms |
+| GLM-5.3-Flash | b64 | 241 / 288 | 26.2 ms | 4.54 ms | 4.57 ms |
+| GLM-5.3-Flash | 1K | 288 / 288 | 32.3 ms | 4.77 ms | 4.72 ms |
+| GLM-5.3-Flash | 12K | 288 / 288 | 52.6 ms | 19.2 ms | 17.6 ms |
+| DeepSeek-V4.1-Flash | b1 | 6 / 6 (vLLM) | 1.06 ms | 1.39 ms | 0.25 ms |
+| DeepSeek-V4.1-Flash | b64 | 244 / 384 (vLLM) | 43.4 ms | 1.43 ms | 6.92 ms |
+| DeepSeek-V4.1-Flash | 1K | 384 / 384 (vLLM) | 68.3 ms | 2.19 ms | 8.05 ms |
+| DeepSeek-V4.1-Flash | 12K | 384 / 384 (vLLM) | 82.6 ms | 11.2 ms | 19.0 ms |
 
-Dividing MoE-Infinity wall time by the experts launched (and by 4 streams for GLM) gives about 440 µs per GLM expert and 178 µs per V4.1 expert, flat from batch 1 through 1K. The layer is a loop of dequant-to-BF16 plus a tiny GEMM. The grouped FP8 kernels are one launch.
+For GLM, the external script's routing `(t*17 + j*3) % 288` touches 288 distinct experts at b64, versus the audit's expected 241 for the MoE-Infinity row. For V4.1 external cells, expert counts are recorded only in the vLLM JSON; the SGLang JSON does not record expert counts or routing, so no SGLang expert-count inference is made here.
 
-`v4_moe_forward_sm120_pro6000` with `act_block=32`, the same shapes and expert counts, measured on this GPU the same day: **0.053 ms, 2.81 ms, 6.68 ms, 15.9 ms**. That is the existing grouped kernel, not the Path B loop. The moe-store V4.1 forward calls it when the extension exports the symbol and the RTX PRO 6000 gate passes; a build that only has `v4_expert_forward` stays on the loop. The implementation plan is `docs/superpowers/plans/2026-11-11-grouped-moe-v41-glm53.md`.
+On the MoE-Infinity legacy column, 0.89 ms / 8 and 32.3 ms / 288 are about 111–112 µs of wall time per launched expert at b1 and 1K (`26.2 ms / 241 ≈ 109 µs` at b64). GLM distributes the work across four streams, so these averages cannot establish individual expert latency. V4.1 ran serially at about 177–178 µs per expert through 1K and 215 µs at 12K. The external GLM harness times one grouped API call per iteration. A call may launch multiple CUDA kernels.
 
-The V4.1 vLLM and SGLang cells were measured on GPU 4, the other Max-Q part, the same day. SGLang is FlashInfer CUTLASS `cutlass_fused_moe` with MXFP8 activations and MXFP4 weights, SwiGLU inside the kernel, checkpoint scales already interleaved, and the activation quant call outside the timer (`results/framework_bench/mxfp4_grouped.json`). vLLM is two calls to vendored DeepGEMM `m_grouped_fp8_fp4_gemm_nt_contiguous` (gate+up, then down). SwiGLU, the FP8 requant between them, and the token permute are outside that timer, so those cells are a lower bound on `DeepGemmFP4Experts.apply` (`results/framework_bench/vllm_mxfp4_grouped.json`). Batch 1 uses 6 rows; the other three points give every one of the 384 experts an equal share of `tokens × 6` rows. Round-robin at batch 64 therefore touches 384 experts, while the MoE-Infinity row uses the audit's expected 244.
+`v4_moe_forward_sm120_pro6000` with `act_block=32`, the same shapes and 6/244/384/384 experts, measured on GPU 5 the same day: **0.053 ms, 2.81 ms, 6.68 ms, 15.9 ms** ([v41_grouped.json](results/framework_bench/v41_grouped.json)). That is the existing grouped V4.1 kernel, not the legacy loop. A capable moe-store reaches it through the `engine_ops.py` gate above; a build that only has `v4_expert_forward` stays on the loop. The implementation plan is [2026-11-11-grouped-moe-v41-glm53.md](../../docs/superpowers/plans/2026-11-11-grouped-moe-v41-glm53.md).
+
+The V4.1 vLLM and SGLang cells were measured on GPU 4, the other Max-Q part, the same day, and are kernel-only scopes. SGLang is FlashInfer CUTLASS `cutlass_fused_moe` with MXFP8 activations and MXFP4 weights, SwiGLU inside the kernel, checkpoint scales already interleaved, and the activation quant call outside the timer ([mxfp4_grouped.json](results/framework_bench/mxfp4_grouped.json)). vLLM is two calls to vendored DeepGEMM `m_grouped_fp8_fp4_gemm_nt_contiguous` (gate+up, then down). SwiGLU, the FP8 requant between them, and the token permute are outside that timer, so those cells are a lower bound on `DeepGemmFP4Experts.apply` ([vllm_mxfp4_grouped.json](results/framework_bench/vllm_mxfp4_grouped.json)). For vLLM, batch 1 uses 6 rows and each of the other three points gives all 384 experts an equal share of `tokens × 6` rows, so batch 64 touches 384 experts while the MoE-Infinity row uses the audit's expected 244.
+
+The raw per-iteration inputs for the MoE-Infinity legacy short-table cells (b1/b64/1K/12K) are missing from `results/framework_bench/`: no JSON there holds them, and [summary_expert_layer.csv](results/summary_expert_layer.csv) is the 2026-11-01 audit run with different medians. Those legacy rows are quoted from the earlier report/plan records and cannot be re-derived from the committed raw files.
 
 ## What is not claimed
 
-- The 2026-11-09 source comparison did not time vLLM or SGLang. The GLM rows are the 2026-11-11 grouped FP8 Triton timing on untuned default tiles. The V4.1 vLLM column is two DeepGEMM GEMMs and the SGLang column is the fused CUTLASS MoE. A tuned tile or a full expert-module wrapper can move those cells.
+- The 2026-11-09 source comparison was not a timing run. The 2026-11-11 GLM rows are external grouped FP8 Triton timing on untuned default tiles. The V4.1 vLLM column is two DeepGEMM GEMMs (a lower bound; SwiGLU, requant and permute excluded) and the SGLang column is the fused CUTLASS MoE (activation quant excluded). A tuned tile or a full expert-module wrapper can move those cells. All timings are on RTX PRO 6000 Blackwell Max-Q sm_120 parts (GPU 4 or GPU 5 as stated), not on sm_100/sm_103 and not serving measurements.
+- No timing is claimed for the current-main native per-expert FP8 gate in `expert_module.cpp` or for any new grouped GLM kernel; #357 remains open for grouped GLM.
 - MoE-Infinity expert-layer percentages assume resident weights and uniform routing. Offload makes PCIe the roof, and the kernel gap matters on hits ([REPORT.md](REPORT.md) §8).
 - "Auto" means the backend each tree selects when the user does not pass a MoE or attention backend. An explicit flag can pick Marlin, TileLang, or DeepGEMM on either stack.
 - Correctness of the sm_120 attention fallbacks (SGLang `trtllm` DSA for GLM-5.3-Flash, FlashInfer specialization presence) was not executed here. The source section is the gate each tree applies. The timing section is the kernel measurement.
 
 ## Long prefill, 2026-11-11
 
-One expert layer on GPU 5, the other RTX PRO 6000 Blackwell Max-Q (GPU 4 was already running a bench). Synthetic weights, same shapes as the section above. Token counts follow the audit convention: 9k = 9216, 16k = 16384, 32k = 32768, 64k = 65536, 128k = 131072, 200k = 204800. At every length every routed expert is active (384 for V4.1-Flash, 288 for GLM-5.3-Flash). CUDA events, warmup 2, then 8 timed iterations at 32k and below and 5 at 64k and above. Each iteration is synchronized. The cell is the statistical median (the average of the two central samples when the count is even). No size failed. Full microsecond medians and the per-iteration samples are in `results/framework_bench/prefill_longctx.json`. The tables below are those medians in milliseconds, three significant figures. The numbers in "Measured layer time, 2026-11-11" are unchanged; those V4.1 vLLM and SGLang cells were a separate run on GPU 4.
+One expert layer on GPU 5, the other RTX PRO 6000 Blackwell Max-Q (GPU 4 was already running a bench). Synthetic weights, same shapes as the section above. Token counts follow the audit convention: 9k = 9216, 16k = 16384, 32k = 32768, 64k = 65536, 128k = 131072, 200k = 204800. At every length every routed expert is active (384 for V4.1-Flash, 288 for GLM-5.3-Flash). CUDA events, warmup 2, then 8 timed iterations at 32k and below and 5 at 64k and above. Each iteration is synchronized. The cell is the statistical median (the average of the two central samples when the count is even). No size failed. Full microsecond medians and the per-iteration samples are in [prefill_longctx.json](results/framework_bench/prefill_longctx.json). The tables below are those medians in milliseconds, three significant figures. The numbers in "Measured layer time, 2026-11-11" are unchanged; those V4.1 vLLM and SGLang cells were a separate run on GPU 4.
 
 ### DeepSeek-V4.1-Flash
 

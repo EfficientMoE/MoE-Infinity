@@ -1,17 +1,21 @@
-"""Time one grouped MoE layer at the V4.1-Flash and GLM-5.3-Flash shapes.
+"""Time the external GLM-5.3-Flash grouped FP8-block-128 MoE kernels.
 
-Run with the interpreter that owns the stack:
+Only GLM-5.3-Flash external grouped timings are claimed here: SGLang's
+`fused_moe` and vLLM's `fused_experts` on the default Triton tile (the
+shapes are H=4096, I=2048, E=288, top-8, FP8 block 128). Weights are synthetic
+and all 288 experts are allocated. Routing is `(t*17 + j*3) % 288`, which
+touches all 288 distinct experts at b64 and above. This records kernel time on one
+GPU. The script records versions and the GPU name in the
+output JSON.
+
+Run from the repository root using the stack’s interpreter and a new output file.
 
   CUDA_VISIBLE_DEVICES=5 /path/to/sglang/python \
-      benchmarks/kernel_audit/bench_external_grouped_moe.py --stack sglang
+      benchmarks/kernel_audit/bench_external_grouped_moe.py --stack sglang \
+      --out ./sglang_grouped_moe.json
   CUDA_VISIBLE_DEVICES=5 /path/to/vllm/python \
-      benchmarks/kernel_audit/bench_external_grouped_moe.py --stack vllm
-
-GLM-5.3-Flash is the sm_120 grouped FP8-block-128 kernel (SGLang Triton,
-vLLM fused_experts). DeepSeek-V4.1-Flash is attempted as FlashInfer CUTLASS
-MXFP4 when that entry point imports; a failure is recorded and does not
-discard the FP8 rows. Weights are synthetic. This is kernel time, not a
-serving measurement.
+      benchmarks/kernel_audit/bench_external_grouped_moe.py --stack vllm \
+      --out ./vllm_grouped_moe.json
 """
 
 from __future__ import annotations
