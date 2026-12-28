@@ -13,6 +13,9 @@ eager path builds. It reproduces ``MiniMaxM3VLIndexer.build_block_mask`` and
 output matches the eager correctness reference. A future FlashInfer or local
 CUDA kernel slots in behind the same entry point; the provider is chosen
 separately once the decision-checkpoint evidence is recorded on the PR.
+
+Newer transformers releases (5.27+) no longer expose ``build_block_mask`` and
+delegate the opt-in wrapper to the original Hugging Face eager forward.
 """
 
 from __future__ import annotations
@@ -25,6 +28,42 @@ def _hf_minimax_module():
     from transformers.models.minimax_m3_vl import modeling_minimax_m3_vl
 
     return modeling_minimax_m3_vl
+
+
+def _supports_legacy_indexer_contract(module) -> bool:
+    indexer = getattr(module, "indexer", None)
+    return indexer is not None and callable(
+        getattr(indexer, "build_block_mask", None)
+    )
+
+
+def _unwrap_attention_forward(forward):
+    seen = set()
+    while forward is not None and id(forward) not in seen:
+        seen.add(id(forward))
+        wrapped = getattr(forward, "_minimax_m3_indexer_wrapped", None)
+        if wrapped is None:
+            return forward
+        forward = wrapped
+    return None
+
+
+def _delegate_to_hf_forward(
+    self, hidden_states, position_embeddings, attention_mask, cache, kwargs
+):
+    original = _unwrap_attention_forward(getattr(type(self), "forward", None))
+    if original is None or original is indexer_attention_forward:
+        raise RuntimeError(
+            "MiniMax-M3 kernel cannot resolve the original HF forward."
+        )
+    return original(
+        self,
+        hidden_states,
+        position_embeddings,
+        attention_mask,
+        cache,
+        **kwargs,
+    )
 
 
 def minimax_m3_sparse_attention(
@@ -84,7 +123,21 @@ def indexer_attention_forward(
     Mirrors the recorded hook: projections, QK-norm, partial RoPE, and indexer
     selection are identical to the eager path; only the dense mask build plus
     attention interface is replaced by :func:`minimax_m3_sparse_attention`.
+    On newer compression-mask contracts it delegates once to the HF forward.
     """
+    if not _supports_legacy_indexer_contract(self):
+        cache = kwargs.pop("cache", None)
+        if cache is None:
+            cache = past_key_values
+        return _delegate_to_hf_forward(
+            self,
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            cache,
+            kwargs,
+        )
+
     hf = _hf_minimax_module()
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
@@ -143,15 +196,21 @@ def make_minimax_m3_indexer_forward(original_forward):
 
     The wrapper is a verified no-op unless ``enable_minimax_m3_indexer_kernel``
     is set on the module config and the layer owns an indexer; otherwise it
-    delegates to the untouched eager ``original_forward``.
+    delegates to the untouched eager ``original_forward``. It also delegates on
+    newer compression-mask contracts and unwraps prior wrapper links.
     """
+    base_forward = (
+        _unwrap_attention_forward(original_forward) or original_forward
+    )
 
     def forward(self, *args, **kwargs):
         if not getattr(self.config, "enable_minimax_m3_indexer_kernel", False):
-            return original_forward(self, *args, **kwargs)
+            return base_forward(self, *args, **kwargs)
         if getattr(self, "indexer", None) is None:
-            return original_forward(self, *args, **kwargs)
+            return base_forward(self, *args, **kwargs)
+        if not _supports_legacy_indexer_contract(self):
+            return base_forward(self, *args, **kwargs)
         return indexer_attention_forward(self, *args, **kwargs)
 
-    forward._minimax_m3_indexer_wrapped = original_forward
+    forward._minimax_m3_indexer_wrapped = base_forward
     return forward

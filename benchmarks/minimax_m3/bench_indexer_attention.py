@@ -13,6 +13,9 @@ events. Only the ``S=8192`` row gates kernel landing: the kernel lands only if
 ``t_kernel <= 0.8 * t_eager``. The ``S=2048`` and ``S=16384`` rows are
 record-only.
 
+On newer transformers without the legacy ``build_block_mask`` indexer contract
+the sweep fails clearly before timing and emits no acceleration metric.
+
 The sweep needs a GPU; ``--help`` and ``--enforce`` run on CPU. Manual GPU run:
 
     CUDA_VISIBLE_DEVICES=0 python benchmarks/minimax_m3/bench_indexer_attention.py
@@ -39,6 +42,13 @@ except ImportError:
 ENFORCED_SEQ_LEN = 8192
 DEFAULT_SEQ_LENS = (2048, 8192, 16384)
 SCRIPT_PATH = "benchmarks/minimax_m3/bench_indexer_attention.py"
+
+
+def _legacy_indexer_contract():
+    from transformers.models.minimax_m3_vl import modeling_minimax_m3_vl
+
+    indexer = modeling_minimax_m3_vl.MiniMaxM3VLIndexer
+    return callable(getattr(indexer, "build_block_mask", None))
 
 
 def _build_attention(device: torch.device, dtype: torch.dtype):
@@ -91,6 +101,14 @@ def _time_ms(run, warmup: int, iters: int) -> float:
 
 
 def run_sweep(args) -> None:
+    if not _legacy_indexer_contract():
+        print(
+            "ERROR: MiniMax-M3 benchmark needs the legacy build_block_mask "
+            "indexer contract; installed transformers delegates to eager.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     from moe_infinity.kernel.minimax_m3_sparse_attention import (
         indexer_attention_forward,
     )
