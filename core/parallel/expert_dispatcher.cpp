@@ -1230,12 +1230,18 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
         throw std::runtime_error("injected fetch failure");
       }
 
+      // Fetch needs only input metadata. Snapshot the tensor handle under
+      // the same lock as SetInputs, without holding it across prefetch waits.
+      torch::Tensor inputs;
+      {
+        std::shared_lock<std::shared_mutex> lock(input_lifetime_mutex_);
+        inputs = hidden_states_;
+      }
       auto device = CUDA_DEVICE(gpu_id);
-      auto original_device =
-          (args.remote) ? CPU_DEVICE : hidden_states_.device();
+      auto original_device = (args.remote) ? CPU_DEVICE : inputs.device();
       int64_t layer_idx = args.layer_idx;
       int64_t expert_idx = args.expert_idx;
-      int64_t batch_size = hidden_states_.size(0);
+      int64_t batch_size = inputs.size(0);
 
       auto expert_node = experts_[expert_idx][layer_idx];
       failure.expert_node = expert_node;
@@ -1260,8 +1266,7 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
           ExecArgs exec_args;
           exec_args.expert_node = expert_node;
           exec_args.out_gpu_id = original_device.index();
-          exec_args.out_dtype =
-              c10::typeMetaToScalarType(hidden_states_.dtype());
+          exec_args.out_dtype = c10::typeMetaToScalarType(inputs.dtype());
           exec_args.evict = false;
           exec_args.hit = true;
           exec_args.generation = args.generation;
@@ -1466,7 +1471,7 @@ void ExpertDispatcher::GPUFetchFunc(int gpu_id) {
         // exec_args.hidden_states = std::move(input);
         exec_args.expert_node = expert_node;
         exec_args.out_gpu_id = original_device.index();
-        exec_args.out_dtype = c10::typeMetaToScalarType(hidden_states_.dtype());
+        exec_args.out_dtype = c10::typeMetaToScalarType(inputs.dtype());
         exec_args.evict = gpu_overload_[gpu_id].load(std::memory_order_acquire);
         if (managed) {
           if (residency_ticket.valid &&
@@ -2857,8 +2862,8 @@ void CUDART_CB ExpertDispatcher::RouteReadyCallback(void* opaque) {
 void ExpertDispatcher::RouteFunc() noexcept {
   RouteArgs args;
   while (route_queue_.Pop(args)) {
-    if (failed_generation_.load(std::memory_order_acquire) == args.generation &&
-        args.generation != 0) {
+    std::shared_lock<std::shared_mutex> input_lock(input_lifetime_mutex_);
+    if (args.generation != 0 && IsStaleGeneration(args.generation)) {
       args.active_flags_host = torch::Tensor();
       args.router_mask_host = torch::Tensor();
       args.router_weight_host = torch::Tensor();
