@@ -424,7 +424,7 @@ def _v4_fp4_expert_weights(H: int, I: int) -> dict:
     return w
 
 
-def _v4_fp4_native_builder(M: int, H: int, I: int):
+def _v4_fp4_native_builder(M: int, H: int, I: int, act_block: int):
     """DeepSeek-V4 native W4A8 block-scaled path, one expert per call."""
 
     def build():
@@ -433,12 +433,16 @@ def _v4_fp4_native_builder(M: int, H: int, I: int):
         x = _rand(M, H, scale=1.0)
         w = _v4_fp4_expert_weights(H, I)
         args = [w[k] for k in ("w1", "s1", "w2", "s2", "w3", "s3")]
-        return lambda: v4.v4_expert_forward_fp4_sm120_pro6000(x, *args, 10.0)
+        return lambda: v4.v4_expert_forward_fp4_sm120_pro6000(
+            x, *args, 10.0, act_block
+        )
 
     return build
 
 
-def _v4_fp4_native_layer_builder(T: int, n_exp: int, H: int, I: int, k: int):
+def _v4_fp4_native_layer_builder(
+    T: int, n_exp: int, H: int, I: int, k: int, act_block: int
+):
     """One MoE layer on the native path: a single grouped call for T tokens
     routed top-k over n_exp distinct (cold) experts, routing on device."""
 
@@ -462,7 +466,9 @@ def _v4_fp4_native_layer_builder(T: int, n_exp: int, H: int, I: int, k: int):
         x = _rand(T, H, scale=1.0)
 
         def run():
-            v4.v4_moe_forward_sm120_pro6000(x, ids, wts, table, I, 10.0)
+            v4.v4_moe_forward_sm120_pro6000(
+                x, ids, wts, table, I, 10.0, act_block
+            )
 
         run.experts = experts  # keep the weights alive
         return run
@@ -507,7 +513,12 @@ def _expert_impls(m: MoEModel):
         impls.append(("fp8_prod", _fp8_prod_builder))
     if m.expert_dtype.startswith("fp4"):
         impls.append(("v4_fp4_prod", _v4_fp4_builder))
-        impls.append(("v4_fp4_native", _v4_fp4_native_builder))
+        impls.append(
+            (
+                "v4_fp4_native",
+                lambda M, H, I: _v4_fp4_native_builder(M, H, I, m.act_block),
+            )
+        )
     impls.append(("cutlass_fused", _cutlass_builder))
     if m.key in _EXPERT_ACT:
         impls.append(
@@ -540,6 +551,9 @@ def expert_cases(model_keys: list[str] | None = None) -> list[Case]:
             if M > 8192:
                 meta["exceeds_kMaxTokens"] = True
             for impl, builder in _expert_impls(m):
+                case_meta = dict(meta)
+                if impl == "v4_fp4_native":
+                    case_meta["act_block"] = m.act_block
                 cases.append(
                     Case(
                         f"{key}|{lbl}|{impl}",
@@ -553,7 +567,7 @@ def expert_cases(model_keys: list[str] | None = None) -> list[Case]:
                         build=builder(M, H, I),
                         per_layer=A,
                         layers=m.moe_layers,
-                        meta=dict(meta),
+                        meta=case_meta,
                     )
                 )
     return cases
@@ -892,12 +906,21 @@ def expert_layer_cases(model_keys: list[str] | None = None) -> list[Case]:
         H, I = c.meta["H"], c.meta["I"]
         eb = 3 * H * I * _W_BYTES[c.impl]
         streams = 1 if c.impl in _SEQUENTIAL_IMPLS else EXEC_STREAMS
-        if c.impl == "v4_fp4_native":  # one grouped launch per layer
+        meta = {**c.meta, "n_exec": n_exec, "streams": streams}
+        flops = c.flops * n_exec
+        bytes_min = c.bytes_min * n_exec
+        if c.impl == "v4_fp4_native":  # one grouped call per layer
             m = MODELS[c.model]
+            T, k = c.meta["tokens"], m.top_k
             build = _v4_fp4_native_layer_builder(
-                c.meta["tokens"], n_exec, H, I, m.top_k
+                T, n_exec, H, I, k, m.act_block
             )
-            streams = 1
+            # Grouped routing processes every slot, even when the mean
+            # rows per active expert is fractional (e.g. b16).
+            rows = T * k
+            meta.update(streams=1, routed_rows=rows)
+            flops = 6 * H * I * rows
+            bytes_min = eb * n_exec + 2 * rows * H * BF16
         else:
             build = _layer_builder(c, n_exec, eb, streams)
         out.append(
@@ -908,12 +931,12 @@ def expert_layer_cases(model_keys: list[str] | None = None) -> list[Case]:
                 phase=c.phase,
                 size=c.size,
                 impl=c.impl,
-                flops=c.flops * n_exec,
-                bytes_min=c.bytes_min * n_exec,
+                flops=flops,
+                bytes_min=bytes_min,
                 build=build,
                 per_layer=1.0,
                 layers=c.layers,
-                meta={**c.meta, "n_exec": n_exec, "streams": streams},
+                meta=meta,
                 iters=5,
             )
         )

@@ -42,6 +42,7 @@ class MoEModel:
     shared: int = 0  # number of shared experts
     shared_inter: int = 0
     expert_dtype: str = "bf16"  # checkpoint format of routed experts
+    act_block: int = 128  # FP4 activation quantisation group (V4.1: 32)
     max_ctx: int = 0
     attn: Attn = field(default_factory=lambda: Attn("gqa", 0, 0, 0, 0))
 
@@ -270,6 +271,7 @@ MODELS: dict[str, MoEModel] = {
             shared=1,
             shared_inter=2304,
             expert_dtype="fp4_e2m1_ue8m0",
+            act_block=32,
             max_ctx=1048576,
             attn=Attn(
                 "dsv4",
