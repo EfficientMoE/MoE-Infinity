@@ -1,6 +1,6 @@
 """Generic fused MXFP4 dequantization + GEMM Triton kernel.
 
-This is the original (pre-#312) implementation, kept unchanged as the path for
+This is the original (pre-#312) implementation, used as the path for
 every GPU that is not the RTX PRO 6000 Blackwell (sm_120a): the kernels in
 ``mxfp4_gemm.py`` use sm_120a-only instructions and launch tables tuned on
 that card, and are hardware-gated (see docs/hardware-gated-kernels.md).
@@ -56,6 +56,10 @@ def _ldexp(mantissa, exponent):
     return mantissa * power_of_2
 
 
+def _m_bucket(M: int) -> int:
+    return triton.next_power_of_2(min(M, 4096))
+
+
 @triton.autotune(
     configs=[
         triton.Config(
@@ -89,7 +93,7 @@ def _ldexp(mantissa, exponent):
             num_warps=4,
         ),
     ],
-    key=["M", "N", "K"],
+    key=["M_BUCKET", "N", "K"],
 )
 @triton.jit
 def _fused_mxfp4_gemm_kernel(
@@ -103,6 +107,7 @@ def _fused_mxfp4_gemm_kernel(
     M,
     N,
     K,
+    M_BUCKET,  # Autotune only. Grid and masks still use the exact M.
     # Strides
     stride_lhs_m,
     stride_lhs_k,
@@ -266,6 +271,7 @@ def fused_mxfp4_gemm_generic(
         M,
         N,
         K,
+        _m_bucket(M),
         x_2d.stride(0),
         x_2d.stride(1),
         weight_packed.stride(0),

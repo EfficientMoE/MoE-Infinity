@@ -44,7 +44,10 @@ import triton
 import triton.language as tl
 
 from moe_infinity.kernel._device import device_guard
-from moe_infinity.kernel.mxfp4_gemm_generic import fused_mxfp4_gemm_generic
+from moe_infinity.kernel.mxfp4_gemm_generic import (
+    _m_bucket,
+    fused_mxfp4_gemm_generic,
+)
 from moe_infinity.utils.hw_profile import RTX_PRO_6000, SM120, supports
 
 
@@ -525,10 +528,6 @@ def _mxfp4_mma_streamk_sm120_kernel(
 # ---------------------------------------------------------------------------
 # Launch configuration (static, tuned on RTX PRO 6000 Blackwell / sm_120)
 # ---------------------------------------------------------------------------
-
-
-def _m_bucket(M: int) -> int:
-    return triton.next_power_of_2(min(M, 4096))
 
 
 def _num_sms(device: torch.device) -> int:

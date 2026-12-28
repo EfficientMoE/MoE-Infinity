@@ -348,3 +348,18 @@ def test_dispatch_is_hardware_gated_cpu(monkeypatch, name):
             assert calls == ["generic"] and out == "generic"
     finally:
         hw_profile._gates.cache_clear()
+
+
+@requires_cuda
+@requires_triton
+def test_generic_mxfp4_reuses_tuning_with_exact_row_masks(monkeypatch):
+    from moe_infinity.kernel import mxfp4_gemm_generic as generic
+
+    cache = {}
+    monkeypatch.setattr(generic._fused_mxfp4_gemm_kernel, "cache", cache)
+    packed, scales = _weights(96, 128)
+    for rows, expected_entries in [(33, 1), (63, 1), (65, 2)]:
+        x = torch.randn(rows, 128, dtype=torch.bfloat16, device="cuda")
+        out = generic.fused_mxfp4_gemm_generic(x, packed, scales)
+        _check(out, _reference(x, packed, scales, None))
+        assert len(cache) == expected_entries
