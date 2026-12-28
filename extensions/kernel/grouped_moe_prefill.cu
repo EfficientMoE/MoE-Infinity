@@ -90,8 +90,9 @@ template <typename Configs>
 struct Heights;
 template <typename... Gs>
 struct Heights<std::tuple<Gs...>> {
-  static constexpr int big[] = {Gs::kBigM...};
-  static constexpr int small[] = {(Gs::kMixed ? Gs::kSmallM : 0)...};
+  static constexpr int big[sizeof...(Gs)] = {Gs::kBigM...};
+  static constexpr int small[sizeof...(Gs)] = {
+      (Gs::kMixed ? Gs::kSmallM : 0)...};
 };
 
 template <typename Configs, typename F, size_t... Is>
