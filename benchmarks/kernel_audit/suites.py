@@ -2278,6 +2278,101 @@ def mxfp4_gemm_cases(model_keys: list[str] | None = None) -> list[Case]:
     return cases
 
 
+_FP8_GROUPED_MODELS = ("glm-5.3", "glm-5.3-flash")
+
+
+def _fp8_grouped_weights(n: int, H: int, I: int, device: str = "cuda"):
+    """n independent resident synthetic experts: small finite random e4m3fn
+    block-128 weights with positive fp32 multiplicative scales."""
+
+    def proj(rows: int, cols: int):
+        w = (torch.randn(rows, cols, device=device) * 0.02).to(
+            torch.float8_e4m3fn
+        )
+        s = torch.rand(rows // 128, cols // 128, device=device) * 0.01 + 1e-4
+        return w, s
+
+    experts = []
+    for _ in range(n):
+        gate, gate_s = proj(I, H)
+        up, up_s = proj(I, H)
+        down, down_s = proj(H, I)
+        experts.append((gate, gate_s, up, up_s, down, down_s))
+    return experts
+
+
+def _fp8_grouped_routing(T: int, k: int, n: int, device: str = "cuda"):
+    """Balanced top-k routing over n active experts with normalized fp32
+    weights. Flattened slot j goes to expert j % n."""
+    ids = (torch.arange(T * k, device=device) % n).view(T, k)
+    ids = ids.to(torch.int32)
+    wts = torch.rand(T, k, device=device, dtype=torch.float32) + 0.01
+    return ids, wts / wts.sum(-1, keepdim=True)
+
+
+def _fp8_grouped_builder(T: int, n: int, H: int, I: int, k: int):
+    """One MoE layer on the experimental grouped block-128 FP8 path
+    (moe_infinity.kernel.grouped_fp8): all T tokens routed top-k over n
+    resident active experts in a single grouped call, fp32 output."""
+
+    def build():
+        from moe_infinity.kernel.grouped_fp8 import (
+            grouped_fp8,
+            prepare_fp8_experts,
+        )
+
+        experts = _fp8_grouped_weights(n, H, I)
+        prepared = prepare_fp8_experts(experts)
+        ids, wts = _fp8_grouped_routing(T, k, n)
+        x = _rand(T, H, scale=1.0)
+
+        def run():
+            return grouped_fp8(x, ids, wts, prepared)
+
+        return run
+
+    return build
+
+
+def fp8_grouped_cases(model_keys: list[str] | None = None) -> list[Case]:
+    """Standalone opt-in suite for the experimental grouped FP8 GLM layer.
+
+    Only GLM-5.3 / GLM-5.3-Flash; sizes, phase and metadata come from
+    filtering ``expert_cases`` to ``fp8_native``. Uses the grouped-v4 layer
+    accounting: exact 6*H*I*T*k work over every routed slot and the fp8_native
+    per-expert weight bytes for the active experts.
+    """
+    out = []
+    for c in expert_cases(model_keys):
+        if c.impl != "fp8_native" or c.model not in _FP8_GROUPED_MODELS:
+            continue
+        m = MODELS[c.model]
+        H, I, T = c.meta["H"], c.meta["I"], c.meta["tokens"]
+        k = m.top_k
+        n = max(1, round(c.per_layer))
+        rows = T * k
+        eb = 3 * H * I * _W_BYTES["fp8_native"]
+        out.append(
+            Case(
+                c.cid.replace("|", "|layer|", 1).replace(
+                    "|fp8_native", "|fp8_grouped"
+                ),
+                suite="fp8_grouped",
+                model=c.model,
+                phase=c.phase,
+                size=c.size,
+                impl="fp8_grouped",
+                flops=6 * H * I * rows,
+                bytes_min=eb * n + 2 * rows * H * BF16,
+                build=_fp8_grouped_builder(T, n, H, I, k),
+                layers=c.layers,
+                meta={**c.meta, "n_exec": n, "streams": 1, "routed_rows": rows},
+                iters=5,
+            )
+        )
+    return out
+
+
 SUITES: dict[str, Callable[..., list[Case]]] = {
     "expert": expert_cases,
     "mxfp4_gemm": mxfp4_gemm_cases,
@@ -2286,6 +2381,7 @@ SUITES: dict[str, Callable[..., list[Case]]] = {
     "expert_layer_graph": expert_layer_graph_cases,
     "expert_grouped": expert_grouped_cases,
     "expert_real": expert_real_cases,
+    "fp8_grouped": fp8_grouped_cases,
     "attn_prefill": attn_prefill_cases,
     "attn_decode": attn_decode_cases,
     "router": router_cases,
